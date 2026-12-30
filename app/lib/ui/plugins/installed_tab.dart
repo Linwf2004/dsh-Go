@@ -19,6 +19,7 @@ import '../theme/theme.dart';
 import 'connectors_page.dart';
 import 'plugin_actions.dart';
 import 'plugin_detail_sheet.dart';
+import 'offline_plugins.dart';
 import 'plugin_widgets.dart';
 import 'plugins_screen.dart';
 
@@ -118,6 +119,7 @@ class _InstalledPluginsSliverState extends ConsumerState<InstalledPluginsSliver>
     Widget ease(String name, Widget child) => FadeSlideIn(key: ValueKey(name), index: index++, child: child);
     return SliverList.list(
       children: [
+        const AutoDisabledBanner(),
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
           child: SearchCapsule(

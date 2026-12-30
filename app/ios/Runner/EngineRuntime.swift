@@ -856,11 +856,22 @@ enum ProfilePatchMigration {
   }
 }
 
-/// Reads and disables third-party bundles in `profiles/web/package.json` without uninstalling
-/// packages or touching `cordis.patch.yml`, giving iOS a one-tap plugin recovery path.
+/// Reads and edits third-party bundles in `profiles/web/package.json` without the
+/// engine: `dsh.profile.bundles` is the enabled set, `dependencies` is what is
+/// installed, and `node_modules/<name>` is the package on disk. Disabling only
+/// drops the bundle selection (packages and settings stay, re-enabling is one
+/// switch); removing also drops the dependency and the top-level package link.
+/// The pnpm store under `node_modules/.pnpm` is left alone: other bundles may
+/// link into it, and pnpm prunes orphans on its next install. This is the one
+/// state the recovery card, the offline plugin page and the startup
+/// auto-disable (autodisable1) all read and write.
 enum ProfilePlugins {
+  private static func profileDir(dshHome: URL) -> URL {
+    dshHome.appendingPathComponent("profiles/web", isDirectory: true)
+  }
+
   private static func manifestURL(dshHome: URL) -> URL {
-    dshHome.appendingPathComponent("profiles/web/package.json")
+    profileDir(dshHome: dshHome).appendingPathComponent("package.json")
   }
 
   private static func isRegularFile(_ url: URL) -> Bool {
@@ -874,6 +885,56 @@ enum ProfilePlugins {
     "@deepseek-ai/dsh-client-ui-exec-host",
   ]
 
+  static func isCore(_ name: String) -> Bool { coreBundles.contains(name) }
+
+  /// npm package names only: an optional `@scope/` plus one path component, so a
+  /// name can never walk out of `node_modules`.
+  static func isValidName(_ name: String) -> Bool {
+    name.range(of: #"^(@[A-Za-z0-9][A-Za-z0-9._~-]*/)?[A-Za-z0-9][A-Za-z0-9._~-]*$"#, options: .regularExpression) != nil
+  }
+
+  private static func packageDir(dshHome: URL, name: String) -> URL {
+    var dir = profileDir(dshHome: dshHome).appendingPathComponent("node_modules", isDirectory: true)
+    for part in name.split(separator: "/") {
+      dir = dir.appendingPathComponent(String(part), isDirectory: true)
+    }
+    return dir
+  }
+
+  private struct Manifest {
+    var root: [String: Any]
+    var dsh: [String: Any]
+    var profile: [String: Any]
+    var bundles: [String]
+    var dependencies: [String: Any]
+  }
+
+  private static func readManifest(dshHome: URL) -> Manifest? {
+    let url = manifestURL(dshHome: dshHome)
+    guard isRegularFile(url), let data = try? Data(contentsOf: url),
+      let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+      let dsh = root["dsh"] as? [String: Any],
+      let profile = dsh["profile"] as? [String: Any],
+      let bundles = profile["bundles"] as? [String]
+    else { return nil }
+    return Manifest(
+      root: root, dsh: dsh, profile: profile, bundles: bundles,
+      dependencies: (root["dependencies"] as? [String: Any]) ?? [:])
+  }
+
+  private static func writeManifest(dshHome: URL, _ manifest: Manifest) throws {
+    var root = manifest.root
+    var dsh = manifest.dsh
+    var profile = manifest.profile
+    profile["bundles"] = manifest.bundles
+    dsh["profile"] = profile
+    root["dsh"] = dsh
+    root["dependencies"] = manifest.dependencies
+    let encoded = try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys])
+    let text = String(decoding: encoded, as: UTF8.self).replacingOccurrences(of: "\\/", with: "/") + "\n"
+    try Data(text.utf8).write(to: manifestURL(dshHome: dshHome), options: .atomic)
+  }
+
   private static func thirdParty(bundles: [String], deps: Set<String>) -> [String] {
     var seen = Set<String>()
     var out: [String] = []
@@ -884,36 +945,131 @@ enum ProfilePlugins {
   }
 
   static func thirdPartyBundles(dshHome: URL) -> [String] {
-    let url = manifestURL(dshHome: dshHome)
-    guard isRegularFile(url), let data = try? Data(contentsOf: url),
-      let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-      let dsh = root["dsh"] as? [String: Any],
-      let profile = dsh["profile"] as? [String: Any],
-      let bundles = profile["bundles"] as? [String]
-    else { return [] }
-    let deps = Set(((root["dependencies"] as? [String: Any]) ?? [:]).keys)
-    return thirdParty(bundles: bundles, deps: deps)
+    guard let manifest = readManifest(dshHome: dshHome) else { return [] }
+    return thirdParty(bundles: manifest.bundles, deps: Set(manifest.dependencies.keys))
   }
 
   static func disableThirdPartyBundles(dshHome: URL) throws -> [String] {
-    let url = manifestURL(dshHome: dshHome)
-    guard isRegularFile(url) else { return [] }
-    let data = try Data(contentsOf: url)
-    guard var root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-      var dsh = root["dsh"] as? [String: Any],
-      var profile = dsh["profile"] as? [String: Any],
-      let bundles = profile["bundles"] as? [String]
-    else { return [] }
-    let deps = Set(((root["dependencies"] as? [String: Any]) ?? [:]).keys)
-    let disabled = thirdParty(bundles: bundles, deps: deps)
+    guard var manifest = readManifest(dshHome: dshHome) else { return [] }
+    let disabled = thirdParty(bundles: manifest.bundles, deps: Set(manifest.dependencies.keys))
     if disabled.isEmpty { return [] }
     let disabledSet = Set(disabled)
-    profile["bundles"] = bundles.filter { !disabledSet.contains($0) }
-    dsh["profile"] = profile
-    root["dsh"] = dsh
-    let encoded = try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys])
-    let text = String(decoding: encoded, as: UTF8.self).replacingOccurrences(of: "\\/", with: "/") + "\n"
-    try Data(text.utf8).write(to: url, options: .atomic)
+    manifest.bundles = manifest.bundles.filter { !disabledSet.contains($0) }
+    try writeManifest(dshHome: dshHome, manifest)
     return disabled
+  }
+
+  // MARK: Offline plugin page (engine stopped)
+
+  /// Every installed third-party bundle plus selected names with no dependency
+  /// (a broken selection the person may still want to switch off or remove).
+  static func offlineBundles(dshHome: URL) -> [[String: Any]] {
+    guard let manifest = readManifest(dshHome: dshHome) else { return [] }
+    let deps = Set(manifest.dependencies.keys)
+    var names: [String] = []
+    var seen = Set<String>()
+    let candidates = manifest.bundles + manifest.dependencies.keys.sorted()
+    for name in candidates
+    where !coreBundles.contains(name) && isValidName(name) &&
+      (deps.contains(name) || !name.hasPrefix("@deepseek-ai/")) {
+      if seen.insert(name).inserted { names.append(name) }
+    }
+    return names.map { name in
+      var row: [String: Any] = [
+        "name": name,
+        "enabled": manifest.bundles.contains(name),
+        "installed": deps.contains(name),
+        "removable": deps.contains(name) || manifest.bundles.contains(name),
+      ]
+      if let source = manifest.dependencies[name] as? String { row["source"] = source }
+      let packageJSON = packageDir(dshHome: dshHome, name: name).appendingPathComponent("package.json")
+      if let data = try? Data(contentsOf: packageJSON),
+        let package = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+      {
+        if let version = package["version"] as? String { row["version"] = version }
+        if let description = package["description"] as? String { row["description"] = description }
+      }
+      return row
+    }
+  }
+
+  /// Switches one bundle in the selection. Enabling needs the dependency still
+  /// installed; disabling keeps it, so the switch can undo itself offline.
+  @discardableResult
+  static func setEnabled(dshHome: URL, name: String, enabled: Bool) throws -> Bool {
+    guard isValidName(name), !coreBundles.contains(name) else {
+      throw EngineFailure("plugin_not_manageable", "这个插件不能离线停用或启用。")
+    }
+    guard var manifest = readManifest(dshHome: dshHome) else {
+      throw EngineFailure("plugin_profile_missing", "还没有本机插件配置，先启动一次引擎。")
+    }
+    if enabled {
+      guard manifest.dependencies[name] != nil else {
+        throw EngineFailure("plugin_not_installed", "这个插件已卸载，不能直接启用，请重新安装。")
+      }
+      if manifest.bundles.contains(name) { return false }
+      manifest.bundles.append(name)
+    } else {
+      if !manifest.bundles.contains(name) { return false }
+      manifest.bundles = manifest.bundles.filter { $0 != name }
+    }
+    try writeManifest(dshHome: dshHome, manifest)
+    return true
+  }
+
+  /// Uninstalls one bundle offline: selection, dependency and the top-level
+  /// package link go; settings and data elsewhere in the profile stay.
+  static func removeBundle(dshHome: URL, name: String) throws {
+    guard isValidName(name), !coreBundles.contains(name) else {
+      throw EngineFailure("plugin_not_manageable", "这个插件不能离线卸载。")
+    }
+    guard var manifest = readManifest(dshHome: dshHome) else {
+      throw EngineFailure("plugin_profile_missing", "还没有本机插件配置，先启动一次引擎。")
+    }
+    guard manifest.dependencies[name] != nil || manifest.bundles.contains(name) else {
+      throw EngineFailure("plugin_not_installed", "这个插件不在已安装列表里。")
+    }
+    manifest.bundles = manifest.bundles.filter { $0 != name }
+    manifest.dependencies[name] = nil
+    try writeManifest(dshHome: dshHome, manifest)
+    // The manifest is the record the engine loads from; a package link that
+    // refuses to go is an orphan pnpm prunes later, not a failed uninstall.
+    try? FileManager.default.removeItem(at: packageDir(dshHome: dshHome, name: name))
+  }
+
+  // MARK: Startup auto-disable (autodisable1)
+
+  /// The enabled third-party bundle the failure log points at: a
+  /// `node_modules/<name>/` stack path or a quoted name, latest mention wins
+  /// (closest to the fatal line), longest name breaks a tie.
+  static func culprit(dshHome: URL, logLines: [String]) -> String? {
+    let enabled = thirdPartyBundles(dshHome: dshHome)
+    guard !enabled.isEmpty else { return nil }
+    var best: (name: String, line: Int)?
+    for (index, line) in logLines.enumerated() {
+      for name in enabled
+      where line.contains("node_modules/\(name)/") || line.contains("node_modules/\(name)'") ||
+        line.contains("'\(name)'") || line.contains("\"\(name)\"") {
+        if best == nil || index > best!.line || (index == best!.line && name.count > best!.name.count) {
+          best = (name, index)
+        }
+      }
+    }
+    return best?.name
+  }
+
+  /// Fallback when the log names nobody: the most recently installed enabled
+  /// third-party bundle, by its package.json modification time. The newest
+  /// arrival is the likeliest reason a working engine stopped starting.
+  static func newestEnabled(dshHome: URL) -> String? {
+    var best: (name: String, modified: Date)?
+    for name in thirdPartyBundles(dshHome: dshHome) {
+      let packageJSON = packageDir(dshHome: dshHome, name: name).appendingPathComponent("package.json")
+      let modified =
+        (try? FileManager.default.attributesOfItem(atPath: packageJSON.path))?[.modificationDate] as? Date
+        ?? .distantPast
+      if best == nil || modified > best!.modified { best = (name, modified) }
+    }
+    return best?.name
   }
 }

@@ -402,6 +402,59 @@ class RuntimeStatus {
 }
 
 /// What "恢复上次正常的配置" would change in the main profile.
+/// autodisable1: one row of the offline plugin page, read from the profile
+/// manifest without the engine.
+class OfflinePluginBundle {
+  const OfflinePluginBundle({
+    required this.name,
+    this.version,
+    this.description,
+    this.source,
+    this.enabled = false,
+    this.installed = false,
+    this.removable = false,
+  });
+
+  factory OfflinePluginBundle.fromMap(Map<Object?, Object?> map) => OfflinePluginBundle(
+    name: map['name'] is String ? map['name'] as String : '',
+    version: map['version'] is String ? map['version'] as String : null,
+    description: map['description'] is String ? map['description'] as String : null,
+    source: map['source'] is String ? map['source'] as String : null,
+    enabled: map['enabled'] == true,
+    installed: map['installed'] == true,
+    removable: map['removable'] == true,
+  );
+
+  final String name;
+  final String? version;
+  final String? description;
+  final String? source;
+  final bool enabled;
+  final bool installed;
+  final bool removable;
+}
+
+/// autodisable1: a plugin the host disabled after it broke engine startup.
+class AutoDisabledPlugin {
+  const AutoDisabledPlugin({required this.name, this.at, this.identified = false});
+
+  factory AutoDisabledPlugin.fromMap(Map<Object?, Object?> map) => AutoDisabledPlugin(
+    name: map['name'] is String ? map['name'] as String : '',
+    at: switch (map['at']) {
+      final num seconds when seconds > 0 =>
+        DateTime.fromMillisecondsSinceEpoch((seconds * 1000).round()),
+      _ => null,
+    },
+    identified: map['identified'] == true,
+  );
+
+  final String name;
+  final DateTime? at;
+
+  /// The failure log named it; false means it was the newest installed guess.
+  final bool identified;
+}
+
 class LastKnownGood {
   const LastKnownGood({
     required this.available,
@@ -696,6 +749,47 @@ class RuntimeBridge {
       return const [];
     }
   }
+
+  /// autodisable1: installed third-party bundles read straight from
+  /// `profiles/web/package.json`, engine or no engine. iOS only; other hosts
+  /// answer an empty list.
+  Future<List<OfflinePluginBundle>> offlinePluginBundles() async {
+    try {
+      final list = await _methods.invokeListMethod<Object?>('offlinePluginBundles') ?? const [];
+      return [
+        for (final e in list)
+          if (e is Map) OfflinePluginBundle.fromMap(e.cast<Object?, Object?>()),
+      ];
+    } on MissingPluginException {
+      return const [];
+    }
+  }
+
+  /// autodisable1: switches one bundle in the profile selection while the
+  /// engine is stopped. Takes effect at the next engine start.
+  Future<void> setOfflinePluginEnabled(String name, bool enabled) =>
+      _methods.invokeMethod<void>('setOfflinePluginEnabled', {'name': name, 'enabled': enabled});
+
+  /// autodisable1: uninstalls one bundle while the engine is stopped
+  /// (selection, dependency and package link; settings stay).
+  Future<void> removeOfflinePlugin(String name) =>
+      _methods.invokeMethod<void>('removeOfflinePlugin', {'name': name});
+
+  /// autodisable1: plugins the host disabled by itself after a startup
+  /// failure, newest last, until the person dismisses them.
+  Future<List<AutoDisabledPlugin>> autoDisabledPlugins() async {
+    try {
+      final list = await _methods.invokeListMethod<Object?>('autoDisabledPlugins') ?? const [];
+      return [
+        for (final e in list)
+          if (e is Map) AutoDisabledPlugin.fromMap(e.cast<Object?, Object?>()),
+      ];
+    } on MissingPluginException {
+      return const [];
+    }
+  }
+
+  Future<void> clearAutoDisabledPlugins() => _methods.invokeMethod<void>('clearAutoDisabledPlugins');
 
   /// Removes enabled third-party bundles from `profiles/web/package.json` without uninstalling
   /// packages. Needs the engine stopped (or in safe mode on Android).

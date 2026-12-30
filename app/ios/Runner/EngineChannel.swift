@@ -562,6 +562,11 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
   private var lastErrorCode = ""
   private var queuedStart: (env: [String: String], visualReplies: Bool)?
   private var lastStart: (env: [String: String], visualReplies: Bool)?
+  // autodisable1: bounded auto-disable-and-retry chain for one manual start.
+  private var autoDisableChain = 0
+  private var reachedRunning = false
+  private static let autoDisableLimit = 3
+  private static let autoDisabledKey = "dsh.autodisable1.notices"
   private var initialized = false
 
   private var logSequence = 0
@@ -838,6 +843,33 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
             _ = appendLog("[dsh-app] disabled third-party plugin(s) for recovery: " + disabled.joined(separator: ", "), stream: "system")
           }
           reply(disabled)
+        case "offlinePluginBundles":
+          reply(ProfilePlugins.offlineBundles(dshHome: dshHome))
+        case "setOfflinePluginEnabled", "removeOfflinePlugin":
+          guard pending == nil else { throw EngineFailure("runtime_not_stopped", "运行时正在安装或启动。") }
+          let phase = native?.currentState()["phase"] as? String ?? "idle"
+          if ["starting", "running", "stopping"].contains(phase) {
+            throw EngineFailure("runtime_not_stopped", "引擎运行中请在插件页直接管理；停下后可离线禁用或卸载。")
+          }
+          guard let name = arguments["name"] as? String, !name.isEmpty else {
+            throw EngineFailure("plugin_name_missing", "没有指定插件。")
+          }
+          if call.method == "setOfflinePluginEnabled" {
+            let enabled = arguments["enabled"] as? Bool ?? false
+            _ = try ProfilePlugins.setEnabled(dshHome: dshHome, name: name, enabled: enabled)
+            _ = appendLog(
+              "[dsh-app] offline \(enabled ? "enabled" : "disabled") plugin: \(name) (autodisable1)",
+              stream: "system")
+          } else {
+            try ProfilePlugins.removeBundle(dshHome: dshHome, name: name)
+            _ = appendLog("[dsh-app] offline uninstalled plugin: \(name) (autodisable1)", stream: "system")
+          }
+          reply(nil)
+        case "autoDisabledPlugins":
+          reply(autoDisabledNotices())
+        case "clearAutoDisabledPlugins":
+          UserDefaults.standard.removeObject(forKey: EngineChannel.autoDisabledKey)
+          reply(nil)
         case "storageStatus":
           reply(["granted": false, "permission": false, "legacy": false, "guestPath": ""] as [String: Any])
         case "networkMetered":
@@ -1139,6 +1171,7 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
       throw EngineFailure("ios_unsupported", "iOS 宿主没有安全模式。")
     }
     let environment = try validated(env)
+    autoDisableChain = 0
     let phase = native?.currentState()["phase"] as? String ?? "idle"
     if phase == "starting" || phase == "running" || pending == "start" { return }
     if pending != nil { throw EngineFailure("start_busy", "运行时正在安装。") }
@@ -1182,6 +1215,7 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
         rememberSecret(value)
       }
       requestedStop = false
+      reachedRunning = false
       runtimeGeneration += 1
       lastStart = (environment, visualReplies)
       if (try? preparePhone()) == nil {
@@ -1340,9 +1374,11 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
     }
     if !batch.isEmpty { emit(["type": "logs", "entries": batch]) }
 
+    if phase == "running" { reachedRunning = true }
     let exitCode = state["exitCode"] as? Int
     let errorCode = state["errorCode"] as? String ?? ""
     if phase != lastPhase || token != lastToken || exitCode != lastExitCode || errorCode != lastErrorCode {
+      let previousPhase = lastPhase
       if phase == "error" || (phase == "exited" && !requestedStop && queuedStart == nil) {
         failureLines = recent(300).compactMap { $0["line"] as? String }
       }
@@ -1351,6 +1387,28 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
       lastToken = token
       lastExitCode = exitCode
       lastErrorCode = errorCode
+      // autodisable1: a start that never reached running, with a third-party
+      // plugin to blame, disables that plugin for good and retries in place.
+      // Bounded per manual start; heap-limit exits (70) are not plugin blame.
+      if (phase == "error" || phase == "exited") && previousPhase == "starting" && !reachedRunning &&
+        !requestedStop && queuedStart == nil && exitCode != 70 &&
+        autoDisableChain < EngineChannel.autoDisableLimit, let retry = lastStart
+      {
+        let lines = recent(300).compactMap { $0["line"] as? String }
+        let culprit = ProfilePlugins.culprit(dshHome: dshHome, logLines: lines)
+        // Weak evidence (no log culprit) only counts in the foreground, where a
+        // system background kill cannot explain the exit.
+        let target = culprit ?? (lifecycle.foreground ? ProfilePlugins.newestEnabled(dshHome: dshHome) : nil)
+        if let target, (try? ProfilePlugins.setEnabled(dshHome: dshHome, name: target, enabled: false)) == true {
+          autoDisableChain += 1
+          recordAutoDisabled(name: target, identified: culprit != nil)
+          _ = appendLog(
+            "[dsh-app] 引擎启动失败，已自动禁用插件 \(target)（autodisable1，"
+              + (culprit != nil ? "日志定位" : "最近安装") + "），正在重试启动。",
+            stream: "system")
+          queuedStart = retry
+        }
+      }
       emitStatus()
     }
     if phase == "exited" || phase == "error", let next = queuedStart {
@@ -1366,6 +1424,22 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
       source.cancel()
       timer = nil
     }
+  }
+
+  // MARK: Auto-disabled plugin notices (autodisable1)
+
+  private func autoDisabledNotices() -> [[String: Any]] {
+    UserDefaults.standard.array(forKey: EngineChannel.autoDisabledKey) as? [[String: Any]] ?? []
+  }
+
+  private func recordAutoDisabled(name: String, identified: Bool) {
+    var notices = autoDisabledNotices().filter { ($0["name"] as? String) != name }
+    notices.append([
+      "name": name,
+      "at": Date().timeIntervalSince1970,
+      "identified": identified,
+    ])
+    UserDefaults.standard.set(Array(notices.suffix(10)), forKey: EngineChannel.autoDisabledKey)
   }
 
   // MARK: Logs

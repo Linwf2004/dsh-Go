@@ -26,6 +26,27 @@ final thirdPartyPluginsProvider = FutureProvider.autoDispose<List<String>>((ref)
   }
 });
 
+/// autodisable1: installed bundles from the profile manifest, for the offline
+/// plugin page while the iOS engine is stopped. Refreshes on phase changes.
+final offlinePluginBundlesProvider = FutureProvider.autoDispose<List<OfflinePluginBundle>>((ref) async {
+  ref.watch(localRuntimeProvider.select((s) => s.status.phase));
+  try {
+    return await ref.read(runtimeBridgeProvider).offlinePluginBundles();
+  } catch (_) {
+    return const [];
+  }
+});
+
+/// autodisable1: plugins the host disabled itself after a startup failure.
+final autoDisabledPluginsProvider = FutureProvider.autoDispose<List<AutoDisabledPlugin>>((ref) async {
+  ref.watch(localRuntimeProvider.select((s) => s.status.phase));
+  try {
+    return await ref.read(runtimeBridgeProvider).autoDisabledPlugins();
+  } catch (_) {
+    return const [];
+  }
+});
+
 /// Home-level files that would also break the safe profile (`/root/.dsh/cordis.patch.yml`,
 /// `.env` files with launch-only variables).
 final safePreflightProvider = FutureProvider.autoDispose<List<SafeHazard>>((ref) async {

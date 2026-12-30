@@ -8,6 +8,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
 import '../../plugins/native/native_state.dart';
+import '../../runtime/runtime_bridge.dart';
 import '../../runtime/runtime_state.dart';
 import '../../share_code/guest_fs.dart';
 import '../../state/android_features.dart';
@@ -25,6 +26,7 @@ import '../theme/app_icons.dart';
 import 'installed_tab.dart';
 import 'market_disclaimer.dart';
 import 'market_tab.dart';
+import 'offline_plugins.dart';
 import 'plugin_actions.dart';
 
 enum PluginsTab { installed, market }
@@ -213,6 +215,15 @@ class _PluginsScreenState extends ConsumerState<PluginsScreen> {
     );
   }
 
+  /// autodisable1: the iOS local engine is stopped or failed to start, so the
+  /// installed list comes from the profile manifest and can be edited offline.
+  bool _offlineLocal(PluginHost? host) {
+    if (ref.watch(operatingSystemProvider) != 'ios') return false;
+    if (!ref.watch(activeHostProvider).isLocal) return false;
+    if (host != null && !host.isLocal) return false;
+    return ref.watch(localRuntimeProvider.select((s) => s.status.phase)) != RuntimePhase.running;
+  }
+
   Widget _page(BuildContext context, L10n l10n, PluginHost? host) {
     final importHost =
         _tab == PluginsTab.installed &&
@@ -223,7 +234,7 @@ class _PluginsScreenState extends ConsumerState<PluginsScreen> {
         : null;
     return AppPage(
       title: l10n.pluginsTitle,
-      subtitle: Text(_subtitle(host)),
+      subtitle: Text(_tab == PluginsTab.installed && _offlineLocal(host) ? '引擎未启动，可离线禁用/卸载已安装插件' : _subtitle(host)),
       actions: [
         const AskAiButton(AskAiTopic.plugins),
         GlassIconButton(
@@ -261,6 +272,7 @@ class _PluginsScreenState extends ConsumerState<PluginsScreen> {
             ),
           ),
         switch (_tab) {
+          PluginsTab.installed when _offlineLocal(host) => const OfflineInstalledPluginsSliver(),
           PluginsTab.installed when host == null && ref.watch(pluginListViewProvider).value == null =>
             const SliverToBoxAdapter(child: _NotConnected()),
           PluginsTab.installed => InstalledPluginsSliver(onBrowse: () => unawaited(_selectTab(PluginsTab.market))),
