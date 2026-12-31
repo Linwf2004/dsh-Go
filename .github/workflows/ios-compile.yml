@@ -254,13 +254,17 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/ish-tools"
           "$RUNNER_TEMP/ish-tools/bin/pip" install meson==1.7.2 ninja==1.11.1.4
           echo "$RUNNER_TEMP/ish-tools/bin" >> "$GITHUB_PATH"
-          echo "$RUNNER_TEMP/ish-shims" >> "$GITHUB_PATH"
+          # Do NOT put ish-shims on GITHUB_PATH: zig cc rejects Apple's
+          # -arch arm64 spelling (unknown architecture: 'arm64'), which
+          # broke ring's build script in the archive step (run #10).
+          # Only the iSH identify/compile steps prepend it to PATH.
           PATH="$RUNNER_TEMP/ish-shims:$PATH" clang --version
           PATH="$RUNNER_TEMP/ish-shims:$PATH" ld.lld --version
 
       - name: Identify the pinned iSH build inputs
         id: ish-inputs
         run: |
+          export PATH="$RUNNER_TEMP/ish-shims:$PATH"
           device="$(bash tooling/ios/build-ish.sh --cache-key iphoneos)"
           simulator="$(bash tooling/ios/build-ish.sh --cache-key iphonesimulator)"
           key="$(printf '%s\n%s\n' "$device" "$simulator" | shasum -a 256 | cut -d' ' -f1)"
@@ -279,6 +283,7 @@ jobs:
       - name: Compile iSH and its N-API owner for the simulator and device
         id: ish-build
         run: |
+          export PATH="$RUNNER_TEMP/ish-shims:$PATH"
           sdks="iphonesimulator iphoneos"
           if [[ "${{ inputs.archive_only }}" == "true" ]]; then sdks="iphoneos"; fi
           for sdk in $sdks; do
