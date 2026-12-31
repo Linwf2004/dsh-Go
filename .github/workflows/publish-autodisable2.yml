@@ -6,7 +6,7 @@ permissions:
   actions: read
 jobs:
   publish:
-    runs-on: ubuntu-latest
+        runs-on: macos-13
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -22,7 +22,7 @@ jobs:
           test -n "$IPA"
           cp "$IPA" dsh-go-2.3.0-ios-unsigned-autodisable2.ipa
           ls -lh dsh-go-2.3.0-ios-unsigned-autodisable2.ipa
-          SHA256="$(sha256sum dsh-go-2.3.0-ios-unsigned-autodisable2.ipa | cut -d' ' -f1)"
+          SHA256="$(shasum -a 256 dsh-go-2.3.0-ios-unsigned-autodisable2.ipa | cut -d' ' -f1)"
           echo "IPA sha256: $SHA256"
           echo "IPA_SHA256=$SHA256" >> "$GITHUB_ENV"
           python3 - <<'PY'
