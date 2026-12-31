@@ -302,6 +302,8 @@ private final class EngineLifecycle: NSObject, URLSessionTaskDelegate {
   private var retry: DispatchWorkItem?
   private var task: URLSessionTask?
   private var failures = 0
+  private var originSince: Date?
+  private(set) var lastTransportError: Int?
 
   private let queue: DispatchQueue
   private let updateNative: (Bool, Bool) -> Void
@@ -312,7 +314,7 @@ private final class EngineLifecycle: NSObject, URLSessionTaskDelegate {
     configuration.httpCookieStorage = nil
     configuration.httpShouldSetCookies = false
     configuration.connectionProxyDictionary = [:]
-    configuration.timeoutIntervalForRequest = 4
+    configuration.timeoutIntervalForRequest = 10
     let delegateQueue = OperationQueue()
     delegateQueue.underlyingQueue = queue
     return URLSession(configuration: configuration, delegate: self, delegateQueue: delegateQueue)
@@ -378,6 +380,8 @@ private final class EngineLifecycle: NSObject, URLSessionTaskDelegate {
     generation += 1
     task?.cancel()
     origin = baseUrl
+    originSince = baseUrl == nil ? nil : Date()
+    lastTransportError = nil
     self.token = token
     cookie = nil
     requested = -1
@@ -408,14 +412,24 @@ private final class EngineLifecycle: NSObject, URLSessionTaskDelegate {
     let revision = self.revision
     let generation = self.generation
     let current = { [weak self] in self?.generation == generation && self?.revision == revision }
-    let done: (String?) -> Void = { [weak self] code in
+    let done: (String?, Int?) -> Void = { [weak self] code, transportError in
       guard let self, current() else { return }
       if let code {
         self.failure = code
         self.failures += 1
-        // Sockets don't always survive a long suspension. When the listener is gone and
-        // the person is looking at the app, the only way back is a new run.
-        if code == "ios_lifecycle_unavailable", self.foreground, self.failures >= 2 {
+        self.lastTransportError = transportError
+        // autodisable4: a request timeout (NSURLErrorTimedOut) means the engine
+        // is busy, not gone — e.g. rebuilding the recovery index blocks its
+        // event loop past the 4s request timeout, and two timeouts + 1s retry
+        // used to declare lostServer exactly 9s after running, every round.
+        // Only listener-gone errors (cannot connect / connection lost) count
+        // toward lostServer, and only after a post-start grace period with
+        // several consecutive failures. Timeouts keep retrying with backoff.
+        let listenerGone = transportError == NSURLErrorCannotConnectToHost
+          || transportError == NSURLErrorNetworkConnectionLost
+        let age = self.originSince.map { Date().timeIntervalSince($0) } ?? .infinity
+        if code == "ios_lifecycle_unavailable", listenerGone, self.foreground,
+          self.failures >= 4, age > 60 {
           self.lostServer()
           return
         }
@@ -432,40 +446,41 @@ private final class EngineLifecycle: NSObject, URLSessionTaskDelegate {
         self.acknowledged = revision
         self.failure = nil
         self.failures = 0
+        self.lastTransportError = nil
       }
       self.changed()
     }
     if cookie == nil {
-      authenticate(origin: origin, token: token, current: current) { [weak self] code in
+      authenticate(origin: origin, token: token, current: current) { [weak self] code, transportError in
         guard let self else { return }
-        if let code { done(code) } else { self.send(origin: origin, revision: revision, current: current, done: done) }
+        if let code { done(code, transportError) } else { self.send(origin: origin, revision: revision, current: current, done: done) }
       }
     } else {
       send(origin: origin, revision: revision, current: current, done: done)
     }
   }
 
-  private func authenticate(origin: String, token: String, current: @escaping () -> Bool, done: @escaping (String?) -> Void) {
+  private func authenticate(origin: String, token: String, current: @escaping () -> Bool, done: @escaping (String?, Int?) -> Void) {
     var allowed = CharacterSet.alphanumerics
     allowed.insert(charactersIn: "-_")
     guard let encoded = token.addingPercentEncoding(withAllowedCharacters: allowed),
       let url = URL(string: origin + "/?token=" + encoded)
-    else { return done("ios_lifecycle_endpoint") }
+    else { return done("ios_lifecycle_endpoint", nil) }
     let request = URLRequest(url: url)
     task = session.dataTask(with: request) { [weak self] _, response, error in
       guard let self, current() else { return }
-      guard error == nil, let http = response as? HTTPURLResponse else { return done("ios_lifecycle_unavailable") }
+      guard error == nil, let http = response as? HTTPURLResponse else { return done("ios_lifecycle_unavailable", (error as? URLError)?.code.rawValue) }
       let header = http.value(forHTTPHeaderField: "Set-Cookie") ?? ""
       let matches = header.regexMatches(#"dsh-auth-[A-Za-z0-9_-]+=[A-Za-z0-9_.-]+"#)
-      guard http.statusCode == 303, matches.count == 1 else { return done("ios_lifecycle_auth") }
+      guard http.statusCode == 303, matches.count == 1 else { return done("ios_lifecycle_auth", nil) }
       self.cookie = matches[0]
-      done(nil)
+      done(nil, nil)
     }
     task?.resume()
   }
 
-  private func send(origin: String, revision: Int, current: @escaping () -> Bool, done: @escaping (String?) -> Void) {
-    guard let url = URL(string: origin + "/dsh-go/v1/lifecycle"), let cookie else { return done("ios_lifecycle_endpoint") }
+  private func send(origin: String, revision: Int, current: @escaping () -> Bool, done: @escaping (String?, Int?) -> Void) {
+    guard let url = URL(string: origin + "/dsh-go/v1/lifecycle"), let cookie else { return done("ios_lifecycle_endpoint", nil) }
     var request = URLRequest(url: url)
     request.httpMethod = "POST"
     request.setValue(cookie, forHTTPHeaderField: "Cookie")
@@ -481,7 +496,7 @@ private final class EngineLifecycle: NSObject, URLSessionTaskDelegate {
     request.httpBody = try? JSONSerialization.data(withJSONObject: body)
     task = session.dataTask(with: request) { [weak self] data, response, error in
       guard let self, current() else { return }
-      guard error == nil, let http = response as? HTTPURLResponse else { return done("ios_lifecycle_unavailable") }
+      guard error == nil, let http = response as? HTTPURLResponse else { return done("ios_lifecycle_unavailable", (error as? URLError)?.code.rawValue) }
       if http.statusCode == 401 { self.cookie = nil }
       guard http.statusCode == 200, let data,
         let ack = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -491,8 +506,8 @@ private final class EngineLifecycle: NSObject, URLSessionTaskDelegate {
         (nativeHost["available"] as? Int) == 1, (nativeHost["clockFailed"] as? Int) == 0,
         ((host["computePermission"] as? String) == "granted") == continuous,
         (ack["closed"] as? Bool) == false, (ack["blocked"] as? Bool) == false
-      else { return done(http.statusCode == 200 ? "ios_lifecycle_ack" : "ios_lifecycle_control") }
-      done(nil)
+      else { return done(http.statusCode == 200 ? "ios_lifecycle_ack" : "ios_lifecycle_control", nil) }
+      done(nil, nil)
     }
     task?.resume()
   }
@@ -1379,11 +1394,16 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
     let now = Date()
     let run = runBeganAt.map { Int(now.timeIntervalSince($0)) } ?? -1
     let running = runningSince.map { Int(now.timeIntervalSince($0)) } ?? -1
-    let tail = recent(3).compactMap { $0["line"] as? String }.joined(separator: " | ")
+    // autodisable4: exclude diag lines themselves (they nested and bloated
+    // every round) and truncate each line.
+    let tail = recent(50).compactMap { $0["line"] as? String }
+      .filter { !$0.contains("autodisable3 diag") && !$0.contains("autodisable4 diag") }
+      .suffix(3).map { String($0.prefix(160)) }.joined(separator: " | ")
     _ = appendLog(
-      "[dsh-app] autodisable3 diag event=\(event) code=\(exitCode.map(String.init) ?? "-")"
+      "[dsh-app] autodisable4 diag event=\(event) code=\(exitCode.map(String.init) ?? "-")"
         + " runSeconds=\(run) runningSeconds=\(running) reachedRunning=\(reachedRunning)"
         + " unstable=\(unstableCycles) chain=\(autoDisableChain) recovery=\(workspaceRecovery)"
+        + " transport=\(lifecycle.lastTransportError.map(String.init) ?? "-")"
         + " last=\(tail)",
       stream: "system")
   }
