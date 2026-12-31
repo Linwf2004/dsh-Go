@@ -1062,9 +1062,45 @@ enum ProfilePlugins {
   }
 
   private static func clearStaleLocks(dshHome: URL) {
-    let locks = [manifestURL(dshHome: dshHome).path + ".lock"]
-      + patchFiles(dshHome: dshHome).map { $0.path + ".lock" }
-    for path in locks { try? FileManager.default.removeItem(atPath: path) }
+    _ = clearStaleAtomicWriteLocks(dshHome: dshHome)
+  }
+
+  /// autodisable3: removes stale atomic-write writer locks left behind by a
+  /// dead engine generation. A leftover `.credentials.yaml.lock` makes
+  /// authentication-token and remote-connection time out waiting for the
+  /// writer lock, so the engine comes up with entries that never activate
+  /// and the local server dies right after start (code=0 restart loop).
+  /// Callers must only call this while no engine is running (before native
+  /// begin, or offline uninstall with the engine stopped): the in-process
+  /// Node is the only writer, so with it down every such lock is stale.
+  /// Only the lock files go; credentials, settings and manifests stay.
+  /// Returns the removed locks as paths relative to `dshHome`, for logging.
+  static func clearStaleAtomicWriteLocks(dshHome: URL) -> [String] {
+    let files = FileManager.default
+    var candidates: [URL] = [
+      dshHome.appendingPathComponent(".credentials.yaml.lock"),
+      URL(fileURLWithPath: manifestURL(dshHome: dshHome).path + ".lock"),
+    ] + patchFiles(dshHome: dshHome).map { URL(fileURLWithPath: $0.path + ".lock") }
+    // Same lock pattern for any other atomic-write target sitting directly
+    // in the home or profile directory; bounded to those two levels.
+    for directory in [dshHome, profileDir(dshHome: dshHome)] {
+      if let entries = try? files.contentsOfDirectory(atPath: directory.path) {
+        candidates += entries.filter { $0.hasSuffix(".lock") }
+          .map { directory.appendingPathComponent($0) }
+      }
+    }
+    var removed: [String] = []
+    var seen = Set<String>()
+    for url in candidates where seen.insert(url.path).inserted {
+      guard let attrs = try? files.attributesOfItem(atPath: url.path),
+        let type = attrs[.type] as? FileAttributeType,
+        type == .typeRegular || type == .typeSymbolicLink
+      else { continue }
+      if (try? files.removeItem(at: url)) != nil {
+        removed.append(String(url.path.dropFirst(dshHome.path.count + 1)))
+      }
+    }
+    return removed.sorted()
   }
 
   private static func pruneStore(dshHome: URL, name: String) {

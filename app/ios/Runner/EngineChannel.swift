@@ -1286,6 +1286,20 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
       linuxSnapshot["protectedPaths"] = protectedPaths
       try native?.configureGuest(linuxSnapshot)
       native?.updateLifecycle(foreground: lifecycle.foreground, continued: lifecycle.continued)
+      // autodisable3: clear stale atomic-write locks before the engine
+      // starts. begin() only runs with the engine down (start() returns or
+      // queues while starting/running/stopping, queued starts fire after
+      // exit), and the in-process Node is the only writer, so any lock
+      // present now belongs to a dead generation. A leftover
+      // .credentials.yaml.lock otherwise blocks authentication-token and
+      // remote-connection activation and loops code=0 restarts. The phase
+      // check is belt-and-braces: never touch locks a live engine may hold.
+      let phaseBeforeBegin = native?.currentState()["phase"] as? String ?? "idle"
+      if phaseBeforeBegin != "starting" && phaseBeforeBegin != "running" {
+        for lock in ProfilePlugins.clearStaleAtomicWriteLocks(dshHome: dshHome) {
+          _ = appendLog("[dsh-app] 清理陈旧锁 \(lock)（autodisable3）", stream: "system")
+        }
+      }
       try native?.begin(
         runtime: installer.root.path, guest: guestRoot.path, home: dshHome.path, cache: cache.path,
         linuxDirectory: linuxDirectory.path, workspace: workspace.path, env: launchEnvironment)

@@ -313,7 +313,9 @@ class EngineActions extends ConsumerWidget {
             icon: AppIcons.stop,
             label: l10n.commonStop,
             busy: phase == RuntimePhase.stopping,
-            onTap: running ? () => _confirmStop(context, ref) : null,
+            // autodisable3: a hung start must be stoppable too; native stop
+            // clears queuedStart/watchdog and suppresses auto-disable.
+            onTap: running || phase == RuntimePhase.starting ? () => _confirmStop(context, ref) : null,
           ),
         ),
         const SizedBox(width: gap),
