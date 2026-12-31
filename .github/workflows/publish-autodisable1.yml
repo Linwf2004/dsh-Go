@@ -1,0 +1,23 @@
+name: publish autodisable1
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download IPA artifact from run 12
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 52905605672 --repo Linwf2004/dsh-Go --name ios-unsigned-ipa --dir artifact
+          ls -la artifact
+          mv artifact/DSH-Go-unsigned.ipa dsh-go-2.3.0-ios-unsigned-autodisable1.ipa
+          sha256sum dsh-go-2.3.0-ios-unsigned-autodisable1.ipa
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v2.3.0-autodisable1 dsh-go-2.3.0-ios-unsigned-autodisable1.ipa --repo Linwf2004/dsh-Go --target ios/autodisable1 --title "DSH Go 2.3.0 autodisable1" --notes "基于 v2.3.0。新增：引擎启动失败自动禁用肇事插件并重试；引擎未启动/失败/停止时离线禁用/卸载已装插件。Intel 编译机 macos-26-intel + Zig shim 交叉编译。未签名，需自签安装。未真机验证。sha256 7e808d1b61e0590fcb1566debf787e53b1a6f7bd40f1f243ccfd479c66948b21"
