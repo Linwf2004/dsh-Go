@@ -1,0 +1,96 @@
+name: publish autodisable2
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ios-unsigned-ipa
+          run-id: 52935137749
+          github-token: ${{ github.token }}
+          path: artifact
+      - name: Verify IPA
+        run: |
+          set -euo pipefail
+          ls -R artifact
+          IPA="$(find artifact -name '*.ipa' | head -1)"
+          test -n "$IPA"
+          cp "$IPA" dsh-go-2.3.0-ios-unsigned-autodisable2.ipa
+          ls -lh dsh-go-2.3.0-ios-unsigned-autodisable2.ipa
+          SHA256="$(sha256sum dsh-go-2.3.0-ios-unsigned-autodisable2.ipa | cut -d' ' -f1)"
+          echo "IPA sha256: $SHA256"
+          echo "IPA_SHA256=$SHA256" >> "$GITHUB_ENV"
+          python3 - <<'PY'
+          import zipfile, plistlib, struct, re
+          path = 'dsh-go-2.3.0-ios-unsigned-autodisable2.ipa'
+          z = zipfile.ZipFile(path)
+          bad = z.testzip()
+          assert bad is None, f'corrupt entry: {bad}'
+          names = z.namelist()
+          infos = [n for n in names if re.match(r'Payload/[^/]+\.app/Info\.plist$', n)]
+          assert len(infos) == 1, infos
+          app = infos[0].split('/')[1]
+          plist = plistlib.loads(z.read(infos[0]))
+          bundle = plist.get('CFBundleIdentifier')
+          version = plist.get('CFBundleShortVersionString')
+          build = str(plist.get('CFBundleVersion'))
+          minos = str(plist.get('MinimumOSVersion'))
+          print(f'App: {app}')
+          print(f'Bundle ID: {bundle}')
+          print(f'Version: {version} ({build})')
+          print(f'MinimumOSVersion: {minos}')
+          assert bundle == 'io.github.ccch1mneyyy.dshgo', bundle
+          assert version == '2.3.0', version
+          assert build == '3', build
+          assert minos == '15.0', minos
+          exe = f"Payload/{app}/{plist.get('CFBundleExecutable')}"
+          assert exe in names, exe
+          data = z.read(exe)
+          magic, cputype = struct.unpack('<II', data[:8])
+          print(f'Main executable: {exe} ({len(data)} bytes)')
+          print(f'Mach-O magic: {magic:#x}, cputype: {cputype:#x}')
+          assert magic == 0xfeedfacf, hex(magic)
+          assert cputype == 0x0100000c, hex(cputype)
+          print('Main executable architecture: arm64')
+          needles = [b'skip-library-validation', b'com.apple.private']
+          hits = []
+          for n in names:
+              if n == exe or n.endswith(('.plist', '.entitlements')):
+                  d = z.read(n)
+                  for needle in needles:
+                      if needle in d:
+                          hits.append((n, needle.decode()))
+          print(f'Entitlement scan hits (skip-library-validation / com.apple.private): {hits}')
+          assert not hits, hits
+          frameworks = sorted(set(n.split('/')[3] for n in names if n.startswith(f'Payload/{app}/Frameworks/') and len(n.split('/')) > 3))
+          print(f'IPA entries: {len(names)}')
+          print(f'Frameworks: {frameworks}')
+          print(f"CodeSignature present: {any('_CodeSignature' in n for n in names)}")
+          print('IPA verification passed: structure intact')
+          PY
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cat > notes.md <<EOF
+          基于 v2.3.0 autodisable2。
+
+          ## 修复
+          - 修复工作区索引救援在 iOS 未接通。
+          - 坏插件挂死 120 秒 watchdog 自动禁用重试。
+          - 禁用/卸载同步 cordis.patch.yml 加载行。
+          - 卸载深清残留。
+          - 离线页停引擎按钮。
+
+          ## 说明
+          - 未签名，需自签后安装。
+          - 未真机验证。
+          - IPA sha256: \`$IPA_SHA256\`
+          EOF
+          gh release create v2.3.0-autodisable2 dsh-go-2.3.0-ios-unsigned-autodisable2.ipa --repo Linwf2004/dsh-Go --target ios/autodisable1 --title "DSH Go 2.3.0 autodisable2" --notes-file notes.md
