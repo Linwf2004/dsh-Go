@@ -572,6 +572,13 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
   private var workspaceRecovery: Bool { UserDefaults.standard.bool(forKey: EngineChannel.workspaceRecoveryKey) }
   private var startingSince: Date?
   private var watchdogTarget: String?
+  // autodisable3: engine can reach running (web URL printed) then die or lose
+  // its listener within seconds (code=0 loop); exit-based auto-disable required
+  // previousPhase==starting && !reachedRunning, so it never fired there.
+  private var runBeganAt: Date?
+  private var runningSince: Date?
+  private var unstableCycles = 0
+  private static let unstableWindowSeconds: TimeInterval = 90
   private static let watchdogSeconds: TimeInterval = 120
   private var initialized = false
 
@@ -1196,6 +1203,7 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
     }
     let environment = try validated(env)
     autoDisableChain = 0
+    unstableCycles = 0
     watchdogTarget = nil
     startingSince = nil
     let phase = native?.currentState()["phase"] as? String ?? "idle"
@@ -1242,6 +1250,8 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
       }
       requestedStop = false
       reachedRunning = false
+      runBeganAt = Date()
+      runningSince = nil
       runtimeGeneration += 1
       lastStart = (environment, visualReplies)
       if (try? preparePhone()) == nil {
@@ -1332,10 +1342,69 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
     emitStatus()
   }
 
+  // autodisable3: disable log culprit (else newest enabled, foreground only),
+  // record notice, return true when a plugin was disabled.
+  private func disableSuspect(reason: String) -> Bool {
+    guard autoDisableChain < EngineChannel.autoDisableLimit else { return false }
+    let lines = recent(300).compactMap { $0["line"] as? String }
+    let culprit = ProfilePlugins.culprit(dshHome: dshHome, logLines: lines)
+    let target = culprit ?? (lifecycle.foreground ? ProfilePlugins.newestEnabled(dshHome: dshHome) : nil)
+    guard let target,
+      (try? ProfilePlugins.setEnabled(dshHome: dshHome, name: target, enabled: false)) == true
+    else { return false }
+    autoDisableChain += 1
+    recordAutoDisabled(name: target, identified: culprit != nil)
+    _ = appendLog(
+      "[dsh-app] \(reason)，已自动禁用插件 \(target)（autodisable3，"
+        + (culprit != nil ? "日志定位" : "最近安装") + "），正在重试启动。插件页可重新启用。",
+      stream: "system")
+    return true
+  }
+
+  private func diagLog(event: String, exitCode: Int?) {
+    let now = Date()
+    let run = runBeganAt.map { Int(now.timeIntervalSince($0)) } ?? -1
+    let running = runningSince.map { Int(now.timeIntervalSince($0)) } ?? -1
+    let tail = recent(3).compactMap { $0["line"] as? String }.joined(separator: " | ")
+    _ = appendLog(
+      "[dsh-app] autodisable3 diag event=\(event) code=\(exitCode.map(String.init) ?? "-")"
+        + " runSeconds=\(run) runningSeconds=\(running) reachedRunning=\(reachedRunning)"
+        + " unstable=\(unstableCycles) chain=\(autoDisableChain) recovery=\(workspaceRecovery)"
+        + " last=\(tail)",
+      stream: "system")
+  }
+
   private func restartAfterLostServer() {
     guard let lastStart, !requestedStop, pending == nil,
       native?.currentState()["phase"] as? String == "running"
     else { return }
+    diagLog(event: "lostServer", exitCode: nil)
+    // autodisable3: listener dying soon after running, repeatedly, is the
+    // bad-plugin code=0 loop: restart alone never converges. After two rapid
+    // cycles disable the suspect before restarting; with nobody left to blame
+    // and cycles piling up, stop looping instead of restarting forever.
+    let runningFor = runningSince.map { Date().timeIntervalSince($0) } ?? .infinity
+    if runningFor < EngineChannel.unstableWindowSeconds {
+      unstableCycles += 1
+      if unstableCycles >= 2 {
+        if disableSuspect(reason: "引擎启动后本地服务反复失效") {
+          unstableCycles = 0
+        } else if unstableCycles >= 4 {
+          _ = appendLog(
+            "[dsh-app] 引擎反复失效且无可自动禁用的插件，已停止自动重启（autodisable3）。请在插件页离线禁用/卸载后手动启动。",
+            stream: "system")
+          requestedStop = true
+          retirePhone()
+          lifecycle.runtime(baseUrl: nil, token: nil)
+          native?.stop()
+          startPolling()
+          emitStatus()
+          return
+        }
+      }
+    } else {
+      unstableCycles = 0
+    }
     appendLog("本机引擎的本地服务在后台被系统回收，正在重新启动。", stream: "system")
     retirePhone()
     lifecycle.runtime(baseUrl: nil, token: nil)
@@ -1404,7 +1473,10 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
     }
     if !batch.isEmpty { emit(["type": "logs", "entries": batch]) }
 
-    if phase == "running" { reachedRunning = true }
+    if phase == "running" {
+      reachedRunning = true
+      if runningSince == nil { runningSince = Date() }
+    }
     // autodisable2 watchdog: a bad plugin can hang startup without exiting,
     // so the exit-based auto-disable never fires and the engine sits in
     // "starting" forever (offline page locked too). After a generous
@@ -1453,6 +1525,23 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
         failureLines = recent(300).compactMap { $0["line"] as? String }
       }
       if phase == "error" || phase == "exited" { retirePhone() }
+      if (phase == "exited" || phase == "error") && !requestedStop {
+        diagLog(event: phase, exitCode: exitCode)
+        // autodisable3: reached running then exited (incl. code=0) within the
+        // unstable window, twice in a row: disable suspect and retry. The
+        // lostServer path handles its own queued restart; here queuedStart
+        // must be nil so we do not double-queue.
+        let runningFor = runningSince.map { Date().timeIntervalSince($0) } ?? .infinity
+        if previousPhase == "running", reachedRunning, queuedStart == nil, exitCode != 70,
+          runningFor < EngineChannel.unstableWindowSeconds, let retry = lastStart
+        {
+          unstableCycles += 1
+          if unstableCycles >= 2, disableSuspect(reason: "引擎启动后很快退出") {
+            unstableCycles = 0
+            queuedStart = retry
+          }
+        }
+      }
       lastPhase = phase
       lastToken = token
       lastExitCode = exitCode
