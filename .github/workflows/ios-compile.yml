@@ -140,7 +140,7 @@ jobs:
 
   engine:
     runs-on: macos-26-intel
-    timeout-minutes: 120
+    timeout-minutes: 180
     defaults:
       run:
         shell: bash
@@ -233,14 +233,30 @@ jobs:
 
       - name: Install the iSH build tools
         run: |
-          # Homebrew ships ld.lld in its own formula now, not with llvm.
-          brew install llvm lld
+          # Intel runners have no Homebrew bottles for llvm/lld; building
+          # them from source blew the job limit (run #6: 1h54m, cancelled).
+          # iSH only needs clang + ld.lld on PATH to link the arm64 Linux
+          # vdso (vdso/arm64/meson.build: clang -target aarch64-linux-gnu
+          # -fuse-ld=lld); the kernel itself builds with Xcode's clang via
+          # the meson cross file in tooling/ios/ish/build.py. Zig bundles
+          # clang/LLD 19.1.7, so shim both names onto it.
+          zig_archive=zig-x86_64-macos-0.14.1.tar.xz
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$zig_archive" \
+            "https://ziglang.org/download/0.14.1/$zig_archive"
+          echo "b0f8bdfb9035783db58dd6c19d7dea89892acc3814421853e5752fe4573e5f43  $RUNNER_TEMP/$zig_archive" | shasum -a 256 -c -
+          tar -xJf "$RUNNER_TEMP/$zig_archive" -C "$RUNNER_TEMP"
+          mkdir -p "$RUNNER_TEMP/ish-shims"
+          printf '#!/bin/sh\nexec "%s" cc "$@"\n' \
+            "$RUNNER_TEMP/zig-x86_64-macos-0.14.1/zig" > "$RUNNER_TEMP/ish-shims/clang"
+          printf '#!/bin/sh\nexec "%s" ld.lld "$@"\n' \
+            "$RUNNER_TEMP/zig-x86_64-macos-0.14.1/zig" > "$RUNNER_TEMP/ish-shims/ld.lld"
+          chmod +x "$RUNNER_TEMP/ish-shims/clang" "$RUNNER_TEMP/ish-shims/ld.lld"
           python3 -m venv "$RUNNER_TEMP/ish-tools"
           "$RUNNER_TEMP/ish-tools/bin/pip" install meson==1.7.2 ninja==1.11.1.4
           echo "$RUNNER_TEMP/ish-tools/bin" >> "$GITHUB_PATH"
-          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
-          echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
-          PATH="$(brew --prefix lld)/bin:$PATH" ld.lld --version
+          echo "$RUNNER_TEMP/ish-shims" >> "$GITHUB_PATH"
+          PATH="$RUNNER_TEMP/ish-shims:$PATH" clang --version
+          PATH="$RUNNER_TEMP/ish-shims:$PATH" ld.lld --version
 
       - name: Identify the pinned iSH build inputs
         id: ish-inputs
