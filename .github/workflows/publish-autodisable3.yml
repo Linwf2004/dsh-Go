@@ -10,7 +10,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: dsh-go-ios-unsigned
+          name: ios-unsigned-ipa
           path: dist
           github-token: ${{ github.token }}
           run-id: 52965500641
