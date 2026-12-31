@@ -1429,7 +1429,7 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
         _ = appendLog(
           "[dsh-app] 引擎启动超过 \(Int(EngineChannel.watchdogSeconds)) 秒未就绪，停下并自动禁用插件 \(target)（autodisable2），正在重试启动。",
           stream: "system")
-        native?.stop()
+        native.stop()
         startPolling()
       } else {
         // Nobody to blame: do not loop on the watchdog for this start.
