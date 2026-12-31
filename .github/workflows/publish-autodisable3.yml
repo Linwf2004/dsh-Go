@@ -13,7 +13,7 @@ jobs:
           name: dsh-go-ios-unsigned
           path: dist
           github-token: ${{ github.token }}
-          run-id: 52964565701
+          run-id: 52965500641
       - name: Verify IPA and publish release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -57,8 +57,10 @@ jobs:
           DSH Go 2.3.0 (4) iOS 未签名包（autodisable3），基于 v2.3.0 autodisable2。
 
           ## 本版修复
+          - 陈旧锁清理：启动时清理残留的陈旧锁，避免引擎被旧锁阻塞。
           - 引擎进入 running 后失效（假死/无响应）时自动禁用并恢复，不再卡死。
           - 停止引擎以 code=0 退出时的无限重启循环。
+          - 启动中可停止：引擎启动过程中可通过停止按钮取消启动。
           - 增加诊断日志，便于定位引擎失效与重启问题。
 
           ## 安装说明
