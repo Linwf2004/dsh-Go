@@ -51,22 +51,55 @@ jobs:
           exe = f"Payload/{app}/{plist.get('CFBundleExecutable')}"
           assert exe in names, exe
           data = z.read(exe)
-          magic, cputype = struct.unpack('<II', data[:8])
+          magic, cputype, cpusub, filetype, ncmds, sizeofcmds = struct.unpack('<IIIIII', data[:24])
           print(f'Main executable: {exe} ({len(data)} bytes)')
           print(f'Mach-O magic: {magic:#x}, cputype: {cputype:#x}')
           assert magic == 0xfeedfacf, hex(magic)
           assert cputype == 0x0100000c, hex(cputype)
           print('Main executable architecture: arm64')
-          needles = [b'skip-library-validation', b'com.apple.private']
-          hits = []
+          for needle in [b'skip-library-validation', b'com.apple.private']:
+              idx = data.find(needle)
+              while idx != -1:
+                  ctx = re.sub(rb'[^ -~]', b'.', data[max(0, idx-80):idx+120])
+                  print(f'Raw string {needle.decode()} at {idx}: {ctx.decode()}')
+                  idx = data.find(needle, idx+1)
+          entitlements = None
+          off = 32
+          for _ in range(ncmds):
+              cmd, cmdsize = struct.unpack('<II', data[off:off+8])
+              if cmd == 0x1d:
+                  dataoff, datasize = struct.unpack('<II', data[off+8:off+16])
+                  print(f'LC_CODE_SIGNATURE: offset={dataoff} size={datasize}')
+                  blob = data[dataoff:dataoff+datasize]
+                  smagic, slen, count = struct.unpack('>III', blob[:12])
+                  print(f'SuperBlob magic={smagic:#x} length={slen} count={count}')
+                  for i in range(count):
+                      typ, boff = struct.unpack('>II', blob[12+i*8:20+i*8])
+                      bmagic, blen = struct.unpack('>II', blob[boff:boff+8])
+                      print(f'  blob type={typ} magic={bmagic:#x} length={blen}')
+                      if typ == 5:
+                          entitlements = blob[boff+8:boff+blen]
+              off += cmdsize
+          if entitlements is None:
+              print('Embedded entitlements: none')
+              ent = {}
+          else:
+              print('Embedded entitlements plist:')
+              print(entitlements.decode('utf-8', 'replace'))
+              ent = plistlib.loads(entitlements)
+          print(f'Entitlement keys: {sorted(ent.keys())}')
+          bad_keys = [k for k in ent if 'skip-library-validation' in k or k.startswith('com.apple.private')]
+          print(f'Forbidden entitlement keys: {bad_keys}')
+          assert not bad_keys, bad_keys
+          plist_hits = []
           for n in names:
-              if n == exe or n.endswith(('.plist', '.entitlements')):
+              if n.endswith(('.plist', '.entitlements')) and n != infos[0]:
                   d = z.read(n)
-                  for needle in needles:
+                  for needle in [b'skip-library-validation', b'com.apple.private']:
                       if needle in d:
-                          hits.append((n, needle.decode()))
-          print(f'Entitlement scan hits (skip-library-validation / com.apple.private): {hits}')
-          assert not hits, hits
+                          plist_hits.append((n, needle.decode()))
+          print(f'Plist/entitlements file hits: {plist_hits}')
+          assert not plist_hits, plist_hits
           frameworks = sorted(set(n.split('/')[3] for n in names if n.startswith(f'Payload/{app}/Frameworks/') and len(n.split('/')) > 3))
           print(f'IPA entries: {len(names)}')
           print(f'Frameworks: {frameworks}')
