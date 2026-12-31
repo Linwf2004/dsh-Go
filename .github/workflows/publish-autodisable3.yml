@@ -1,0 +1,76 @@
+name: publish autodisable3
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+jobs:
+  publish:
+    runs-on: macos-13
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dsh-go-ios-unsigned
+          path: dist
+          github-token: ${{ github.token }}
+          run-id: 52964565701
+      - name: Verify IPA and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ls -la dist
+          IPA="$(find dist -name '*.ipa' -print -quit)"
+          test -n "$IPA"
+          ASSET="dsh-go-2.3.0-ios-unsigned-autodisable3.ipa"
+          cp "$IPA" "$ASSET"
+          rm -rf verify && mkdir verify && unzip -q "$ASSET" -d verify
+          APP="$(find verify/Payload -maxdepth 1 -name '*.app' -print -quit)"
+          test -n "$APP"
+          PLIST="$APP/Info.plist"
+          BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$PLIST")"
+          VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST")"
+          BUILD="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$PLIST")"
+          MIN_OS="$(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$PLIST")"
+          EXEC_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$PLIST")"
+          echo "Bundle ID: $BUNDLE_ID"
+          echo "Version: $VERSION ($BUILD)"
+          echo "MinimumOSVersion: $MIN_OS"
+          test "$BUNDLE_ID" = "io.github.ccch1mneyyy.dshgo"
+          test "$VERSION" = "2.3.0"
+          test "$BUILD" = "4"
+          test "$MIN_OS" = "15.0"
+          file "$APP/$EXEC_NAME"
+          file "$APP/$EXEC_NAME" | grep -q arm64
+          if codesign -d --entitlements :- "$APP" > entitlements.plist 2>/dev/null; then
+            cat entitlements.plist
+            if grep -E 'task_for_pid|platform-application|com.apple.private|dynamic-codesigning|com.apple.system-task-ports' entitlements.plist; then
+              echo 'Private entitlements found' >&2
+              exit 1
+            fi
+          else
+            echo 'No embedded entitlements (unsigned)'
+          fi
+          SHA256="$(shasum -a 256 "$ASSET" | awk '{print $1}')"
+          echo "SHA256: $SHA256"
+          cat > notes.md <<EOF
+          DSH Go 2.3.0 (4) iOS 未签名包（autodisable3），基于 v2.3.0 autodisable2。
+
+          ## 本版修复
+          - 引擎进入 running 后失效（假死/无响应）时自动禁用并恢复，不再卡死。
+          - 停止引擎以 code=0 退出时的无限重启循环。
+          - 增加诊断日志，便于定位引擎失效与重启问题。
+
+          ## 安装说明
+          - 未签名 IPA，需自行签名后安装（自签）。
+          - 未真机验证，请谨慎使用。
+
+          ## 核对
+          - Bundle ID: io.github.ccch1mneyyy.dshgo
+          - Version: 2.3.0 (4)
+          - MinimumOSVersion: 15.0
+          - Arch: arm64
+          - 无私有权限（private entitlements）
+          - SHA256: $SHA256
+          EOF
+          gh release create v2.3.0-autodisable3 "$ASSET" --repo "$GITHUB_REPOSITORY" --target ios/autodisable1 --title "DSH Go 2.3.0 autodisable3" --notes-file notes.md
