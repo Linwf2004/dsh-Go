@@ -1003,6 +1003,11 @@ enum ProfilePlugins {
     guard var manifest = readManifest(dshHome: dshHome) else {
       throw EngineFailure("plugin_profile_missing", "还没有本机插件配置，先启动一次引擎。")
     }
+    // autodisable2: a profile/home cordis.patch.yml insert row naming this
+    // package loads it regardless of the bundle selection, so disabling the
+    // bundle alone left the bad plugin loading. Mark those rows disabled on
+    // disable; remove only our marker on enable.
+    patchRows(dshHome: dshHome, name: name, mode: enabled ? .restore : .disable)
     if enabled {
       guard manifest.dependencies[name] != nil else {
         throw EngineFailure("plugin_not_installed", "这个插件已卸载，不能直接启用，请重新安装。")
@@ -1035,6 +1040,224 @@ enum ProfilePlugins {
     // The manifest is the record the engine loads from; a package link that
     // refuses to go is an orphan pnpm prunes later, not a failed uninstall.
     try? FileManager.default.removeItem(at: packageDir(dshHome: dshHome, name: name))
+    // autodisable2 deep clean: uninstalling used to leave the engine still
+    // unable to start. Residue that can keep a removed plugin loading or
+    // block profile writes, all removed only while the engine is stopped
+    // (the channel guards that): cordis.patch.yml rows naming the package
+    // (profile + home, backed up first), stale atomic-write locks whose
+    // holder is gone, the package's unreferenced .pnpm store dirs, and a
+    // stale node_modules/.modules.yaml naming it (pnpm regenerates it).
+    // Conversations, settings, credentials and other plugins are untouched;
+    // pnpm-lock.yaml is left for pnpm to prune on its next install.
+    patchRows(dshHome: dshHome, name: name, mode: .strip)
+    clearStaleLocks(dshHome: dshHome)
+    pruneStore(dshHome: dshHome, name: name)
+  }
+
+  private enum PatchRowMode { case strip, disable, restore }
+
+  private static func patchFiles(dshHome: URL) -> [URL] {
+    [profileDir(dshHome: dshHome).appendingPathComponent("cordis.patch.yml"),
+     dshHome.appendingPathComponent("cordis.patch.yml")]
+  }
+
+  private static func clearStaleLocks(dshHome: URL) {
+    let locks = [manifestURL(dshHome: dshHome).path + ".lock"]
+      + patchFiles(dshHome: dshHome).map { $0.path + ".lock" }
+    for path in locks { try? FileManager.default.removeItem(atPath: path) }
+  }
+
+  private static func pruneStore(dshHome: URL, name: String) {
+    let modules = profileDir(dshHome: dshHome).appendingPathComponent("node_modules", isDirectory: true)
+    let store = modules.appendingPathComponent(".pnpm", isDirectory: true)
+    let files = FileManager.default
+    // Store dirs still linked from a remaining top-level package stay.
+    var referenced = Set<String>()
+    if let entries = try? files.contentsOfDirectory(atPath: modules.path) {
+      for entry in entries where entry != ".pnpm" {
+        let top = modules.appendingPathComponent(entry)
+        let candidates = entry.hasPrefix("@")
+          ? ((try? files.contentsOfDirectory(atPath: top.path)) ?? []).map { top.appendingPathComponent($0) }
+          : [top]
+        for candidate in candidates {
+          if let dest = try? files.destinationOfSymbolicLink(atPath: candidate.path) {
+            for part in dest.split(separator: "/") where part != ".." && part != "." {
+              referenced.insert(String(part))
+            }
+          }
+        }
+      }
+    }
+    let prefixes = [name.replacingOccurrences(of: "/", with: "+") + "@", name + "@"]
+    if let dirs = try? files.contentsOfDirectory(atPath: store.path) {
+      for dir in dirs where prefixes.contains(where: { dir.hasPrefix($0) }) && !referenced.contains(dir) {
+        try? files.removeItem(at: store.appendingPathComponent(dir))
+      }
+    }
+    let modulesYaml = modules.appendingPathComponent(".modules.yaml")
+    if let text = try? String(contentsOf: modulesYaml, encoding: .utf8), text.contains(name) {
+      try? files.removeItem(at: modulesYaml)
+    }
+  }
+
+  /// Edits cordis.patch.yml rows whose `name:` is this package (or a subpath
+  /// of it). JSON-formatted patch files go through JSON; YAML goes through a
+  /// conservative indentation-block edit. A one-time backup is kept beside
+  /// the file. Unparseable files are left alone.
+  private static func patchRows(dshHome: URL, name: String, mode: PatchRowMode) {
+    for url in patchFiles(dshHome: dshHome) {
+      guard isRegularFile(url), let text = try? String(contentsOf: url, encoding: .utf8),
+        text.contains(name)
+      else { continue }
+      let edited: String?
+      if text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("[") {
+        edited = patchRowsJSON(text, name: name, mode: mode)
+      } else {
+        edited = patchRowsYAML(text, name: name, mode: mode)
+      }
+      guard let edited, edited != text else { continue }
+      let backup = URL(fileURLWithPath: url.path + ".bak-autodisable2")
+      if !FileManager.default.fileExists(atPath: backup.path) {
+        try? FileManager.default.copyItem(at: url, to: backup)
+      }
+      try? Data(edited.utf8).write(to: url, options: .atomic)
+    }
+  }
+
+  private static func namesPlugin(_ value: String, _ name: String) -> Bool {
+    value == name || value.hasPrefix(name + "/")
+  }
+
+  private static func patchRowsJSON(_ text: String, name: String, mode: PatchRowMode) -> String? {
+    guard let root = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [Any] else { return nil }
+    func walk(_ value: Any) -> Any? {
+      if let dict = value as? [String: Any] {
+        if let rowName = dict["name"] as? String, namesPlugin(rowName, name) {
+          switch mode {
+          case .strip: return nil
+          case .disable:
+            var copy = dict; copy["disabled"] = true; return copy
+          case .restore:
+            var copy = dict; copy["disabled"] = nil; return copy
+          }
+        }
+        var out: [String: Any] = [:]
+        for (key, item) in dict { out[key] = walk(item) }
+        return out
+      }
+      if let array = value as? [Any] { return array.compactMap(walk) }
+      return value
+    }
+    guard let cleaned = walk(root),
+      let data = try? JSONSerialization.data(withJSONObject: cleaned, options: [.prettyPrinted, .sortedKeys])
+    else { return nil }
+    return String(decoding: data, as: UTF8.self) + "\n"
+  }
+
+  private static func patchRowsYAML(_ text: String, name: String, mode: PatchRowMode) -> String? {
+    var lines = text.components(separatedBy: "\n")
+    func indent(of line: String) -> Int { line.prefix(while: { $0 == " " }).count }
+    func isDash(_ line: String) -> Bool {
+      let trimmed = line.drop(while: { $0 == " " })
+      return trimmed == "-" || trimmed.hasPrefix("- ")
+    }
+    // Item blocks: a dash line plus following lines indented deeper than it.
+    func blocks() -> [(start: Int, end: Int, dashIndent: Int)] {
+      var out: [(Int, Int, Int)] = []
+      for i in lines.indices where isDash(lines[i]) {
+        let d = indent(of: lines[i])
+        var end = i + 1
+        while end < lines.count {
+          let line = lines[end]
+          if line.trimmingCharacters(in: .whitespaces).isEmpty { end += 1; continue }
+          if indent(of: line) > d { end += 1 } else { break }
+        }
+        out.append((i, end, d))
+      }
+      return out
+    }
+    func rowName(in block: (start: Int, end: Int, dashIndent: Int)) -> (value: String, line: Int)? {
+      // The row's own name: the shallowest `name:` in the block (nested
+      // config rows sit deeper and belong to their own item blocks).
+      var best: (String, Int, Int)?
+      for i in block.start..<block.end {
+        let line = lines[i]
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        let body = trimmed.hasPrefix("- ") ? String(trimmed.dropFirst(2)) : trimmed
+        guard body.hasPrefix("name:") else { continue }
+        var value = String(body.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+        if (value.hasPrefix("'") && value.hasSuffix("'")) || (value.hasPrefix("\"") && value.hasSuffix("\"")) {
+          value = String(value.dropFirst().dropLast())
+        }
+        let depth = indent(of: line)
+        if best == nil || depth < best!.2 { best = (value, i, depth) }
+      }
+      return best.map { ($0.0, $0.1) }
+    }
+    // Deepest blocks first so removals/insertions don't shift outer ranges
+    // we still need; recompute after each edit for simplicity (files are small).
+    var changed = false
+    var guardRounds = 0
+    while guardRounds < 200 {
+      guardRounds += 1
+      let matching = blocks()
+        .filter { block in
+          guard rowName(in: block).map({ namesPlugin($0.value, name) }) ?? false else { return false }
+          // Disable: skip rows already disabled so every matching row is marked.
+          if mode == .disable {
+            return !(block.start..<block.end).contains {
+              lines[$0].trimmingCharacters(in: .whitespaces).hasPrefix("disabled:")
+            }
+          }
+          return true
+        }
+        .sorted { $0.dashIndent > $1.dashIndent }
+      guard let block = matching.first, let row = rowName(in: block) else { break }
+      switch mode {
+      case .strip:
+        // Only strip the innermost matching block; outer insert parents are
+        // cleaned below once empty.
+        lines.removeSubrange(block.start..<block.end)
+        changed = true
+      case .disable:
+        let pad = String(repeating: " ", count: indent(of: lines[row.line]) + (isDash(lines[row.line]) ? 2 : 0))
+        lines.insert(pad + "disabled: true # autodisable2", at: row.line + 1)
+        changed = true
+      case .restore:
+        let marker = (block.start..<block.end).first {
+          lines[$0].contains("disabled: true # autodisable2")
+        }
+        guard let marker else { return changed ? lines.joined(separator: "\n") : text }
+        lines.remove(at: marker)
+        changed = true
+      }
+    }
+    if mode == .strip {
+      // Drop insert parents left with no nested items.
+      var i = 0
+      while i < lines.count {
+        let trimmed = lines[i].trimmingCharacters(in: .whitespaces)
+        if trimmed == "- insert:" || trimmed == "insert:" {
+          let d = indent(of: lines[i])
+          var j = i + 1
+          var hasItem = false
+          while j < lines.count {
+            let line = lines[j]
+            if line.trimmingCharacters(in: .whitespaces).isEmpty { j += 1; continue }
+            if indent(of: line) <= d { break }
+            if isDash(line) { hasItem = true }
+            j += 1
+          }
+          if !hasItem {
+            lines.remove(at: i)
+            changed = true
+            continue
+          }
+        }
+        i += 1
+      }
+    }
+    return changed ? lines.joined(separator: "\n") : text
   }
 
   // MARK: Startup auto-disable (autodisable1)

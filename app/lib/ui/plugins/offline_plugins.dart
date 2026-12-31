@@ -13,7 +13,7 @@ import '../common/brief_notice.dart';
 import '../common/list_page_row.dart';
 import 'plugin_widgets.dart';
 
-/// autodisable1: the banner for plugins the host disabled by itself after a
+/// autodisable2: the banner for plugins the host disabled by itself after a
 /// startup failure, so the person can see what was switched off and turn it
 /// back on from the installed list. Shown until dismissed.
 class AutoDisabledBanner extends ConsumerWidget {
@@ -56,7 +56,7 @@ class AutoDisabledBanner extends ConsumerWidget {
   }
 }
 
-/// autodisable1: 「已安装」 while the iOS local engine is stopped or failed to
+/// autodisable2: 「已安装」 while the iOS local engine is stopped or failed to
 /// start. The engine's plugin manager is unreachable then, so this reads and
 /// writes the profile manifest through the native host instead: disable and
 /// uninstall work offline and take effect at the next engine start.
@@ -69,6 +69,37 @@ class OfflineInstalledPluginsSliver extends ConsumerStatefulWidget {
 
 class _OfflineInstalledPluginsSliverState extends ConsumerState<OfflineInstalledPluginsSliver> {
   final _busy = <String>{};
+  bool _stopping = false;
+
+  /// autodisable2: the engine auto-starts (or hangs in starting), which used
+  /// to lock this page with no way out. Stop it here and wait until the
+  /// phase leaves busy/running so the switches unlock in place.
+  Future<void> _stopEngine() async {
+    if (_stopping) return;
+    setState(() => _stopping = true);
+    try {
+      await ref.read(localRuntimeProvider.notifier).stop();
+      for (var i = 0; i < 100; i++) {
+        final phase = ref.read(localRuntimeProvider).status.phase;
+        if (!phase.isBusy && phase != RuntimePhase.running) break;
+        await Future<void>.delayed(const Duration(milliseconds: 200));
+      }
+      ref.invalidate(offlinePluginBundlesProvider);
+      if (mounted) {
+        final phase = ref.read(localRuntimeProvider).status.phase;
+        showBriefNotice(
+          context,
+          !phase.isBusy && phase != RuntimePhase.running
+              ? '引擎已停下，现在可以离线禁用或卸载插件。'
+              : '引擎还没停下，请稍等或到引擎页查看状态。',
+        );
+      }
+    } on Object {
+      if (mounted) showBriefNotice(context, '停引擎失败，请到引擎页重试。');
+    } finally {
+      if (mounted) setState(() => _stopping = false);
+    }
+  }
 
   Future<void> _run(String name, Future<void> Function() action, String done) async {
     if (_busy.contains(name)) return;
@@ -98,7 +129,7 @@ class _OfflineInstalledPluginsSliverState extends ConsumerState<OfflineInstalled
       context: context,
       builder: (dialog) => AlertDialog(
         title: Text('卸载 ${bundle.name}？'),
-        content: const Text('引擎未启动，将离线卸载：删除插件文件和启用记录，插件的设置和数据保留。下次启动引擎时生效。'),
+        content: const Text('引擎未启动，将离线卸载：删除插件文件、启用记录和残留引用，插件的设置和数据保留。下次启动引擎时生效。'),
         actions: [
           TextButton(onPressed: () => Navigator.pop(dialog, false), child: const Text('取消')),
           FilledButton(onPressed: () => Navigator.pop(dialog, true), child: const Text('卸载')),
@@ -131,11 +162,20 @@ class _OfflineInstalledPluginsSliverState extends ConsumerState<OfflineInstalled
           padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
           child: Text(
             engineBusy
-                ? '本机引擎正在启动或运行，离线禁用/卸载先停下引擎再用。'
+                ? '本机引擎正在启动或运行。停下引擎后即可在这里离线禁用或卸载插件。'
                 : '本机引擎未启动。已安装插件可在这里离线禁用或卸载，改动在下次启动引擎时生效。',
             style: theme.textTheme.bodyMedium?.copyWith(color: theme.colorScheme.onSurfaceVariant),
           ),
         ),
+        if (engineBusy)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+            child: FilledButton.icon(
+              onPressed: _stopping ? null : () => unawaited(_stopEngine()),
+              icon: const Icon(Icons.stop_circle_outlined),
+              label: Text(_stopping ? '正在停下引擎…' : '停下引擎'),
+            ),
+          ),
         if (async.isLoading && bundles.isEmpty)
           const Padding(
             padding: EdgeInsets.all(24),

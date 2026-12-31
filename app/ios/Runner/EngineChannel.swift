@@ -567,6 +567,12 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
   private var reachedRunning = false
   private static let autoDisableLimit = 3
   private static let autoDisabledKey = "dsh.autodisable1.notices"
+  // autodisable2: workspace index recovery (Android/OHOS parity) + startup watchdog.
+  private static let workspaceRecoveryKey = "dsh.workspaceRecovery"
+  private var workspaceRecovery: Bool { UserDefaults.standard.bool(forKey: EngineChannel.workspaceRecoveryKey) }
+  private var startingSince: Date?
+  private var watchdogTarget: String?
+  private static let watchdogSeconds: TimeInterval = 120
   private var initialized = false
 
   private var logSequence = 0
@@ -858,17 +864,34 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
             let enabled = arguments["enabled"] as? Bool ?? false
             _ = try ProfilePlugins.setEnabled(dshHome: dshHome, name: name, enabled: enabled)
             _ = appendLog(
-              "[dsh-app] offline \(enabled ? "enabled" : "disabled") plugin: \(name) (autodisable1)",
+              "[dsh-app] offline \(enabled ? "enabled" : "disabled") plugin: \(name) (autodisable2)",
               stream: "system")
           } else {
             try ProfilePlugins.removeBundle(dshHome: dshHome, name: name)
-            _ = appendLog("[dsh-app] offline uninstalled plugin: \(name) (autodisable1)", stream: "system")
+            _ = appendLog("[dsh-app] offline uninstalled plugin: \(name) (autodisable2)", stream: "system")
           }
           reply(nil)
         case "autoDisabledPlugins":
           reply(autoDisabledNotices())
         case "clearAutoDisabledPlugins":
           UserDefaults.standard.removeObject(forKey: EngineChannel.autoDisabledKey)
+          reply(nil)
+        case "setWorkspaceRecovery":
+          // autodisable2: iOS never implemented this, so Dart got
+          // MissingPluginException ("当前版本不支持索引救援"). Persist the
+          // flag; begin() passes DSH_APP_WORKSPACE_RECOVERY to the engine,
+          // which selects the separate recovery index. Neither index is
+          // opened or deleted here. Dart stops the engine first.
+          let phase = native?.currentState()["phase"] as? String ?? "idle"
+          if pending != nil || ["starting", "running", "stopping"].contains(phase) {
+            throw EngineFailure("runtime_not_stopped", "请先停止本机引擎再切换索引救援。")
+          }
+          let enabled = arguments["enabled"] as? Bool ?? false
+          UserDefaults.standard.set(enabled, forKey: EngineChannel.workspaceRecoveryKey)
+          _ = appendLog(
+            "[dsh-app] workspace index recovery \(enabled ? "enabled" : "disabled") (autodisable2)",
+            stream: "system")
+          emitStatus()
           reply(nil)
         case "storageStatus":
           reply(["granted": false, "permission": false, "legacy": false, "guestPath": ""] as [String: Any])
@@ -985,6 +1008,7 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
       "error": shownError,
       "mode": "normal", "safeState": "off", "safeReason": nil, "strikes": 0, "autoSafe": false,
       "failure": nil, "mainFailure": nil, "healthyAt": nil, "networkBlocked": false, "networkBlockedAt": nil,
+      "workspaceRecovery": workspaceRecovery,
       "directEngineEnabled": false, "directEngineAvailable": false, "directEngineActive": false,
       "directEngineFallbackReason": nil,
       "currentExecutionMode": executionMode,
@@ -1172,6 +1196,8 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
     }
     let environment = try validated(env)
     autoDisableChain = 0
+    watchdogTarget = nil
+    startingSince = nil
     let phase = native?.currentState()["phase"] as? String ?? "idle"
     if phase == "starting" || phase == "running" || pending == "start" { return }
     if pending != nil { throw EngineFailure("start_busy", "运行时正在安装。") }
@@ -1224,6 +1250,8 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
       NSTimeZone.resetSystemTimeZone()
       var launchEnvironment = environment
       launchEnvironment["TZ"] = TimeZone.current.identifier
+      // autodisable2: App-owned, overrides any user env of the same name.
+      launchEnvironment["DSH_APP_WORKSPACE_RECOVERY"] = workspaceRecovery ? "1" : "0"
       // Installation changes take effect at the next engine start. This is an
       // App-owned snapshot, never a user environment/configuration override.
       let linux = GuestRootfsInstaller(base: filesDirectory.appendingPathComponent("dsh-guest", isDirectory: true))
@@ -1274,7 +1302,7 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
   private func validated(_ env: [String: Any]?) throws -> [String: String] {
     let reserved: Set<String> = [
       "NODE_OPTIONS", "NODE_PATH", "LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "DSH_HOME", "DSH_AGENTS_HOME",
-      "NODE_COMPILE_CACHE", "HOME", "TMPDIR",
+      "NODE_COMPILE_CACHE", "HOME", "TMPDIR", "DSH_APP_WORKSPACE_RECOVERY",
     ]
     var result: [String: String] = [:]
     for (key, value) in env ?? [:] {
@@ -1290,6 +1318,8 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
 
   private func stop() {
     queuedStart = nil
+    watchdogTarget = nil
+    startingSince = nil
     requestedStop = true
     retirePhone()
     lifecycle.runtime(baseUrl: nil, token: nil)
@@ -1375,6 +1405,46 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
     if !batch.isEmpty { emit(["type": "logs", "entries": batch]) }
 
     if phase == "running" { reachedRunning = true }
+    // autodisable2 watchdog: a bad plugin can hang startup without exiting,
+    // so the exit-based auto-disable never fires and the engine sits in
+    // "starting" forever (offline page locked too). After a generous
+    // foreground-only threshold, stop the engine, disable the suspect and
+    // retry. Slow-but-healthy starts under the threshold are untouched, and
+    // a wrongly disabled plugin can be re-enabled from the plugin page.
+    if phase == "starting" {
+      if startingSince == nil { startingSince = Date() }
+    } else if phase != "stopping" {
+      startingSince = nil
+    }
+    if phase == "starting", !reachedRunning, !requestedStop, watchdogTarget == nil,
+      autoDisableChain < EngineChannel.autoDisableLimit, lifecycle.foreground,
+      let since = startingSince, Date().timeIntervalSince(since) > EngineChannel.watchdogSeconds,
+      lastStart != nil
+    {
+      let lines = recent(300).compactMap { $0["line"] as? String }
+      if let target = ProfilePlugins.culprit(dshHome: dshHome, logLines: lines)
+        ?? ProfilePlugins.newestEnabled(dshHome: dshHome)
+      {
+        watchdogTarget = target
+        _ = appendLog(
+          "[dsh-app] 引擎启动超过 \(Int(EngineChannel.watchdogSeconds)) 秒未就绪，停下并自动禁用插件 \(target)（autodisable2），正在重试启动。",
+          stream: "system")
+        native?.stop()
+        startPolling()
+      } else {
+        // Nobody to blame: do not loop on the watchdog for this start.
+        startingSince = Date().addingTimeInterval(EngineChannel.watchdogSeconds)
+      }
+    }
+    if (phase == "exited" || phase == "error"), let target = watchdogTarget {
+      watchdogTarget = nil
+      startingSince = nil
+      if (try? ProfilePlugins.setEnabled(dshHome: dshHome, name: target, enabled: false)) == true {
+        autoDisableChain += 1
+        recordAutoDisabled(name: target, identified: false)
+        if let retry = lastStart { queuedStart = retry }
+      }
+    }
     let exitCode = state["exitCode"] as? Int
     let errorCode = state["errorCode"] as? String ?? ""
     if phase != lastPhase || token != lastToken || exitCode != lastExitCode || errorCode != lastErrorCode {
@@ -1403,7 +1473,7 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
           autoDisableChain += 1
           recordAutoDisabled(name: target, identified: culprit != nil)
           _ = appendLog(
-            "[dsh-app] 引擎启动失败，已自动禁用插件 \(target)（autodisable1，"
+            "[dsh-app] 引擎启动失败，已自动禁用插件 \(target)（autodisable2，"
               + (culprit != nil ? "日志定位" : "最近安装") + "），正在重试启动。",
             stream: "system")
           queuedStart = retry
@@ -1426,7 +1496,7 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
     }
   }
 
-  // MARK: Auto-disabled plugin notices (autodisable1)
+  // MARK: Auto-disabled plugin notices (autodisable2)
 
   private func autoDisabledNotices() -> [[String: Any]] {
     UserDefaults.standard.array(forKey: EngineChannel.autoDisabledKey) as? [[String: Any]] ?? []
