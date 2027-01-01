@@ -118,7 +118,7 @@ final class IOSPhoneDeviceKeychain: IOSPhonePairingKeychain {
     let status = SecItemCopyMatching(request as CFDictionary, &result)
     if status == errSecItemNotFound { return nil }
     try check(status)
-    guard let data = result as? Data, data.count <= IOSPhonePairingRecord.maximumBytes else {
+    guard let data = result as? Data, data.count <= IOSPhoneLockdownRecord.maximumBytes else {
       throw IOSPhonePairingError.invalid
     }
     return data
@@ -163,9 +163,10 @@ final class IOSPhonePairingStore {
   var willChange: (() -> Void)?
 
   init(keychain: IOSPhonePairingKeychain,
-       lockdownKeychain: IOSPhonePairingKeychain = IOSPhoneDeviceKeychain(account: "current-device-lockdown")) {
+       lockdownKeychain: IOSPhonePairingKeychain? = nil) {
     self.keychain = keychain
     self.lockdownKeychain = lockdownKeychain
+      ?? IOSPhoneDeviceKeychain(account: "current-device-lockdown")
   }
 
   /// Public status describes availability only; no key, identifier, original

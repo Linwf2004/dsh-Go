@@ -475,6 +475,7 @@ final class PhoneRemotePairingPort: NSObject, @preconcurrency NetServiceBrowserD
 /// record exists, iOS >= 26.4 and a Wi-Fi/hotspot address is present;
 /// otherwise the LocalDevVPN loopback route. User choice persists in
 /// UserDefaults; "direct" is the default preference.
+@MainActor
 enum IOSPhoneEndpoint {
   struct Endpoint { let host: String; let direct: Bool }
   static var preferredMode: String {
