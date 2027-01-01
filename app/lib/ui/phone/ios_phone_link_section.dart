@@ -19,7 +19,7 @@ import '../theme/app_icons.dart';
 import 'phone_widgets.dart';
 
 /// What a failed step's code means for the user. Null for codes that need no words.
-String phoneLinkFailureText(L10n l10n, String code) => switch (code) {
+String phoneLinkFailureText(L10n l10n, String code, {bool direct = false}) => switch (code) {
   'ERR_PHONE_BUSY' => l10n.iosPhoneLinkErrorBusy,
   'ERR_PHONE_FOREGROUND_REQUIRED' || 'ERR_PHONE_CLIPBOARD_FOREGROUND_REQUIRED' => l10n.iosPhoneLinkErrorForeground,
   'ERR_PHONE_PAIRING_INVALID' || 'ERR_PHONE_PAIRING_TOO_LARGE' => l10n.iosPhoneLinkErrorPairingInvalid,
@@ -28,7 +28,10 @@ String phoneLinkFailureText(L10n l10n, String code) => switch (code) {
   'ERR_PHONE_PAIRING_LOCKED' => l10n.iosPhoneLinkPairingLocked,
   'ERR_PHONE_PAIRING_REQUIRED' || 'ERR_PHONE_LINK_DISABLED' => l10n.iosPhoneLinkErrorPairingRequired,
   'ERR_PHONE_PAIRING_REVOKED' || 'ERR_PHONE_PAIRING_CHANGED' => l10n.iosPhoneLinkErrorPairingRejected,
-  'ERR_PHONE_TUNNEL' || 'ERR_PHONE_CORE_NOT_READY' || 'ERR_PHONE_PREPARATION_TIMEOUT' => l10n.iosPhoneLinkErrorTunnel,
+  'ERR_PHONE_TUNNEL' || 'ERR_PHONE_CORE_NOT_READY' || 'ERR_PHONE_PREPARATION_TIMEOUT' =>
+    direct
+        ? '直连连不上本机服务（$code）。确认连着 Wi-Fi 或开着个人热点、开发者模式已开启、Lockdown 配对是这台手机的，再重新检查。'
+        : l10n.iosPhoneLinkErrorTunnel,
   'ERR_PHONE_CORE_SERVICE_UNAVAILABLE' || 'ERR_PHONE_DDI_ALREADY_PRESENT' => l10n.iosPhoneLinkErrorServices,
   'ERR_PHONE_DDI_REQUIRED' || 'ERR_PHONE_DDI_CACHE_REQUIRED' => l10n.iosPhoneLinkErrorDdiNeeded,
   'ERR_PHONE_DDI_DOWNLOAD' || 'ERR_PHONE_DDI_CACHE' => l10n.iosPhoneLinkErrorDdiDownload,
@@ -112,8 +115,20 @@ class PhoneLinkSection extends ConsumerWidget {
     // The last connection never confirmed it closed: nothing connects again until the app restarts.
     final faulted = status.phase == PhoneLinkPhase.faulted;
     final checked = !faulted && (view.checked || (status.lastCheck != null && status.lastCheckCode == 'OK'));
-    String failureFor(Set<PhoneLinkStep> steps) =>
-        view.failure != null && steps.contains(view.failedStep) ? phoneLinkFailureText(l10n, view.failure!) : '';
+    final direct = status.connectionMode == 'direct' && status.directUnavailableReason == null;
+    String failureFor(Set<PhoneLinkStep> steps) => view.failure != null && steps.contains(view.failedStep)
+        ? phoneLinkFailureText(l10n, view.failure!, direct: direct)
+        : '';
+    // autodisable7: every tap leaves words behind — running, ok, cancelled, code.
+    String resultFor(PhoneLinkStep step) {
+      if (view.runningStep == step) return '正在处理…直连拨号/挂载最长约 90 秒，可点下方取消。';
+      if (view.lastResultStep != step || view.lastResult == null) return '';
+      return switch (view.lastResult!) {
+        'OK' => '上次结果：成功（OK）',
+        'ERR_PHONE_CANCELLED' => '上次结果：已取消（ERR_PHONE_CANCELLED）',
+        final code => '上次结果：失败（$code）',
+      };
+    }
     String pick(String failure, String fallback) => failure.isNotEmpty ? failure : fallback;
 
     final pairingLine = pick(
@@ -132,21 +147,31 @@ class PhoneLinkSection extends ConsumerWidget {
       failureFor({PhoneLinkStep.enable, PhoneLinkStep.disable}),
       paired || status.enabled ? l10n.iosPhoneLinkEnableHint : l10n.iosPhoneLinkErrorPairingRequired,
     );
+    final checkResult = resultFor(PhoneLinkStep.check);
     final checkLine = pick(
       failureFor({PhoneLinkStep.check}),
-      checked
+      checkResult.isNotEmpty
+          ? checkResult
+          : checked
           ? (status.lastCheckCapabilities['touch'] == false ? l10n.iosPhoneLinkReadOnly : l10n.iosPhoneLinkChecked)
+          : direct
+          ? '确认直连（Wi-Fi/热点）、Lockdown 配对和开发者服务都通，不需要 LocalDevVPN'
           : l10n.iosPhoneLinkCheckHint,
     );
     final canCheck = status.enabled && paired && !busy && !faulted;
     final mounted = status.lastCheckChecks['ddiMounted'] ?? false;
     final ddiCached = status.ddiCached;
+    final mountResult = resultFor(PhoneLinkStep.mount);
     final ddiLine = pick(
       failureFor({PhoneLinkStep.mount}),
-      mounted
+      mountResult.isNotEmpty
+          ? mountResult
+          : mounted
           ? l10n.iosPhoneLinkDdiMountedHint
           : ddiCached
-          ? l10n.iosPhoneLinkDdiCachedHint
+          ? direct
+                ? '镜像已缓存在本机。点「挂载」，经直连由 Apple 个性化并挂载，不需要 LocalDevVPN。'
+                : l10n.iosPhoneLinkDdiCachedHint
           : l10n.iosPhoneLinkDdiHint,
     );
     final ddiDownloadFailure = failureFor({PhoneLinkStep.downloadDdi});
@@ -216,7 +241,7 @@ class PhoneLinkSection extends ConsumerWidget {
           title: l10n.iosPhoneLinkStepCheck,
           subtitle: checkLine,
           trailing: FixButton(
-            label: l10n.iosPhoneLinkCheck,
+            label: view.runningStep == PhoneLinkStep.check ? '检查中…' : l10n.iosPhoneLinkCheck,
             onPressed: canCheck ? () => run(PhoneLinkStep.check) : null,
           ),
         ),
@@ -229,7 +254,11 @@ class PhoneLinkSection extends ConsumerWidget {
             trailing: mounted
                 ? DoneMark(label: l10n.iosPhoneLinkDdiMounted)
                 : FixButton(
-                    label: ddiCached ? l10n.iosPhoneLinkDdiMount : l10n.iosPhoneLinkDdiPrepare,
+                    label: view.runningStep == PhoneLinkStep.mount
+                        ? '挂载中…'
+                        : ddiCached
+                        ? l10n.iosPhoneLinkDdiMount
+                        : l10n.iosPhoneLinkDdiPrepare,
                     onPressed: canCheck ? () => run(PhoneLinkStep.mount) : null,
                   ),
           ),
@@ -252,7 +281,7 @@ class PhoneLinkSection extends ConsumerWidget {
             subtitle: l10n.iosPhoneLinkFaultedHint,
             subtitleMaxLines: 4,
           ),
-        if (busy)
+        if (busy || view.runningStep != null)
           ListPageRow(
             leading: const SizedBox.square(
               dimension: 20,

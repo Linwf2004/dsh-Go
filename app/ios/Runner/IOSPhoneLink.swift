@@ -211,7 +211,9 @@ final class IOSPhoneLink: NSObject, FlutterStreamHandler, @preconcurrency UIDocu
         guard self.enabled, self.pairing.hasRecord || self.pairing.hasLockdownRecord, !self.legacyPresent else { return self.answer(false, code: "ERR_PHONE_LINK_DISABLED") }
         guard !IOSPhoneControl.shared.hasActivePhoneTask else { return self.answer(false, code: "ERR_PHONE_BUSY") }
         let allowed = await self.ask(title: "下载本机开发者镜像？",
-          message: "将从第三方 DeveloperDiskImage 镜像仓库下载约 17 MB 的固定校验镜像并缓存在本机。此步骤不需要 LocalDevVPN，可先在可访问 GitHub 的网络下完成，随后再切换 LocalDevVPN 挂载。",
+          message: IOSPhoneEndpoint.resolve().direct
+            ? "将从第三方 DeveloperDiskImage 镜像仓库下载约 17 MB 的固定校验镜像并缓存在本机。下载和挂载都不需要 LocalDevVPN，挂载走直连。"
+            : "将从第三方 DeveloperDiskImage 镜像仓库下载约 17 MB 的固定校验镜像并缓存在本机。此步骤不需要 LocalDevVPN，可先在可访问 GitHub 的网络下完成，随后再切换 LocalDevVPN 挂载。",
           choices: [("download", "下载"), ("cancel", "取消")])
         guard allowed == "download", self.current(id), self.foreground else { return self.answer(false, code: "ERR_PHONE_CANCELLED") }
         let variant = self.neededDDIVariant ?? IOSPhoneDDICache.defaultVariant()
@@ -241,7 +243,9 @@ final class IOSPhoneLink: NSObject, FlutterStreamHandler, @preconcurrency UIDocu
           let allowed = await self.ask(
             title: cached ? "挂载本机开发者镜像？" : "准备本机开发者镜像？",
             message: cached
-              ? "将校验本机已缓存的固定镜像，向 Apple 请求本机个性化，再经 LocalDevVPN 挂载到这台手机。不会卸载或替换其他正在使用的镜像。"
+              ? IOSPhoneEndpoint.resolve().direct
+                ? "将校验本机已缓存的固定镜像，向 Apple 请求本机个性化，再经直连（无需 LocalDevVPN）挂载到这台手机。不会卸载或替换其他正在使用的镜像。"
+                : "将校验本机已缓存的固定镜像，向 Apple 请求本机个性化，再经 LocalDevVPN 挂载到这台手机。不会卸载或替换其他正在使用的镜像。"
               : "需要时会下载约 17 MB 的固定校验镜像，并向 Apple 请求本机个性化，再挂载到这台手机。镜像来自 DeveloperDiskImage 镜像仓库；不会卸载或替换其他正在使用的镜像。",
             choices: [("mount", cached ? "挂载" : "下载并挂载"), ("cancel", "取消")])
           guard allowed == "mount", self.current(id), self.foreground else { return self.answer(false, code: "ERR_PHONE_CANCELLED") }
@@ -277,8 +281,12 @@ final class IOSPhoneLink: NSObject, FlutterStreamHandler, @preconcurrency UIDocu
         self.lastCheck = ["time": Date().timeIntervalSince1970, "connection": snapshot]
         self.core.stop(ownerID: coreOwner)
         switch checked {
-        case .success: return self.answer(true)
-        case .failure(let failure): return self.answer(false, code: failure.code)
+        case .success:
+          NSLog("[dsh-app] autodisable7 phone %@ result=OK", mount ? "mount" : "check")
+          return self.answer(true)
+        case .failure(let failure):
+          NSLog("[dsh-app] autodisable7 phone %@ result=%@", mount ? "mount" : "check", failure.code)
+          return self.answer(false, code: failure.code)
         }
       }
     default: reply(FlutterMethodNotImplemented)
@@ -286,8 +294,16 @@ final class IOSPhoneLink: NSObject, FlutterStreamHandler, @preconcurrency UIDocu
   }
 
   private func begin(_ reply: @escaping FlutterResult, work: @escaping @MainActor (UUID) async -> [String: Any]) {
-    guard foreground else { reply(answer(false, code: "ERR_PHONE_FOREGROUND_REQUIRED")); return }
-    guard operationID == nil else { reply(answer(false, code: "ERR_PHONE_BUSY")); return }
+    guard foreground else {
+      NSLog("[dsh-app] autodisable7 phone begin rejected code=ERR_PHONE_FOREGROUND_REQUIRED")
+      reply(answer(false, code: "ERR_PHONE_FOREGROUND_REQUIRED")); return
+    }
+    guard operationID == nil else {
+      NSLog("[dsh-app] autodisable7 phone begin rejected code=ERR_PHONE_BUSY")
+      reply(answer(false, code: "ERR_PHONE_BUSY")); return
+    }
+    NSLog("[dsh-app] autodisable7 phone operation begin mode=%@ directUnavailable=%@",
+      IOSPhoneEndpoint.preferredMode, IOSPhoneEndpoint.directUnavailableReason ?? "-")
     let id = UUID(); operationID = id; result = reply; progress = [:]
     operation = Task { [weak self] in
       guard let self, self.current(id) else { return }

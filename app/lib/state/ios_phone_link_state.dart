@@ -30,7 +30,15 @@ enum PhoneLinkStep {
 }
 
 class PhoneLinkView {
-  const PhoneLinkView({this.status, this.failure, this.failedStep, this.checked = false});
+  const PhoneLinkView({
+    this.status,
+    this.failure,
+    this.failedStep,
+    this.checked = false,
+    this.runningStep,
+    this.lastResult,
+    this.lastResultStep,
+  });
 
   /// Null until the first answer, and off iOS (or a build without the native side).
   final PhoneLinkStatus? status;
@@ -42,7 +50,17 @@ class PhoneLinkView {
   /// A connection check passed since the page opened.
   final bool checked;
 
-  bool get busy => status?.operationPending ?? false;
+  /// autodisable7: the step this page started, set synchronously on tap so a
+  /// tap always shows progress even if the native status event is lost or the
+  /// native side is still resolving its endpoint.
+  final PhoneLinkStep? runningStep;
+
+  /// autodisable7: last step's outcome code (`OK`/`ERR_PHONE_...`), shown on
+  /// the page including cancellations, which used to vanish silently.
+  final String? lastResult;
+  final PhoneLinkStep? lastResultStep;
+
+  bool get busy => runningStep != null || (status?.operationPending ?? false);
 }
 
 final phoneLinkProvider = NotifierProvider<PhoneLinkController, PhoneLinkView>(PhoneLinkController.new);
@@ -72,14 +90,41 @@ class PhoneLinkController extends Notifier<PhoneLinkView> {
 
   void _show(PhoneLinkStatus status) {
     if (!ref.mounted) return;
-    state = PhoneLinkView(status: status, failure: state.failure, failedStep: state.failedStep, checked: state.checked);
+    state = PhoneLinkView(
+      status: status,
+      failure: state.failure,
+      failedStep: state.failedStep,
+      checked: state.checked,
+      runningStep: state.runningStep,
+      lastResult: state.lastResult,
+      lastResultStep: state.lastResultStep,
+    );
   }
 
   /// Starts [step]; the native side asks whatever it needs to. One at a time.
   Future<void> run(PhoneLinkStep step) async {
     final api = _api;
-    if (api == null || state.busy) return;
-    state = PhoneLinkView(status: state.status, checked: state.checked && step != PhoneLinkStep.clearPairing);
+    if (api == null) return;
+    if (state.busy) {
+      // autodisable7: never swallow a tap. A stuck operationPending used to
+      // make 检查/挂载 look dead with no words at all.
+      state = PhoneLinkView(
+        status: state.status,
+        failure: 'ERR_PHONE_BUSY',
+        failedStep: step,
+        checked: state.checked,
+        runningStep: state.runningStep,
+        lastResult: 'ERR_PHONE_BUSY',
+        lastResultStep: step,
+      );
+      unawaited(refresh());
+      return;
+    }
+    state = PhoneLinkView(
+      status: state.status,
+      checked: state.checked && step != PhoneLinkStep.clearPairing,
+      runningStep: step,
+    );
     PhoneLinkResult result;
     try {
       result = await switch (step) {
@@ -106,6 +151,8 @@ class PhoneLinkController extends Notifier<PhoneLinkView> {
       failure: failed ? result.code : null,
       failedStep: failed ? step : null,
       checked: (step == PhoneLinkStep.check || step == PhoneLinkStep.mount) ? result.ok : state.checked,
+      lastResult: result.code,
+      lastResultStep: step,
     );
     if (result.status == null) unawaited(refresh());
   }
@@ -149,6 +196,8 @@ class PhoneLinkController extends Notifier<PhoneLinkView> {
       status: result.status ?? state.status,
       failure: failed ? result.code : null,
       checked: state.checked,
+      lastResult: state.lastResult,
+      lastResultStep: state.lastResultStep,
     );
   }
 }

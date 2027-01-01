@@ -126,7 +126,7 @@ final class IOSPhoneSelfRunner {
       runnerBundleId: runner, targetBundleId: target,
       configuredPort: number.flatMap(UInt16.init(exactly:)), configurationValid: validPort,
       pairingData: { try IOSPhonePairingStore.shared.load() },
-      pairingAvailable: { IOSPhonePairingStore.shared.hasRecord })
+      pairingAvailable: { IOSPhonePairingStore.shared.hasRecord || IOSPhonePairingStore.shared.hasLockdownRecord })
   }
 
   /// Internal test seam: the production client is nil unless the build opted in.
@@ -260,14 +260,18 @@ final class IOSPhoneSelfRunner {
   private func begin(_ run: Run) {
     starter = Task { [weak self, weak run] in
       guard let self, let run else { return }
+      // autodisable7: direct dials 62078; skip the loopback Bonjour browse.
+      let endpoint = IOSPhoneEndpoint.resolve()
+      NSLog("[dsh-app] autodisable7 xctest begin mode=%@ host=%@",
+        endpoint.direct ? "direct" : "loopback", endpoint.host)
       let port: UInt16
-      if let configured = self.configuredPort { port = configured }
+      if endpoint.direct { port = 62078 }
+      else if let configured = self.configuredPort { port = configured }
       else { port = await self.resolvePort() }
       guard !Task.isCancelled, self.active === run, !run.stopRequested,
         let handshake = run.handshake, let native = self.native else { return }
       guard self.now() < run.deadline else { self.stop(run, reason: .timedOut); return }
       do {
-        let endpoint = IOSPhoneEndpoint.resolve()
         let config = Configuration(runId: run.id, pairingFile: self.pairingData == nil ? self.pairingURL.path : nil,
           host: endpoint.host, port: endpoint.direct ? 62078 : port, mode: endpoint.direct ? "direct" : "loopback",
           runnerBundleId: self.runnerBundleId,

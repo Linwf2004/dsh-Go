@@ -17,6 +17,10 @@ struct IOSPhoneCoreEvent: Decodable, Sendable {
   var capabilities: [String: Bool]?
   var cleanupConfirmed: Bool?
   var vpnReachable: Bool?
+  var directDial: Bool?
+  var directHeartbeat: Bool?
+  var directTunnel: Bool?
+  var directRsd: Bool?
   var pairingVerified: Bool?
   var lockdownReady: Bool?
   var ddiMounted: Bool?
@@ -200,7 +204,12 @@ final class IOSPhoneCoreDevice: NSObject {
   func prepare(ownerID: String, allowDDIMount: Bool = false,
                current: () -> Bool) async -> Result<[String: Bool], IOSPhoneCoreFailure> {
     guard native != nil else { return .failure(.init(code: "ERR_PHONE_NATIVE_UNAVAILABLE")) }
-    guard pairing.hasRecord else { return .failure(.init(code: "ERR_PHONE_PAIRING_REQUIRED")) }
+    // autodisable7: a lockdown-only import (direct) has no RemotePairing
+    // record; requiring hasRecord here made 检查 fail before dialling.
+    guard pairing.hasRecord || pairing.hasLockdownRecord else {
+      NSLog("[dsh-app] autodisable7 phone prepare rejected code=ERR_PHONE_PAIRING_REQUIRED")
+      return .failure(.init(code: "ERR_PHONE_PAIRING_REQUIRED"))
+    }
     var observed: Run?
     while !Task.isCancelled, current() {
       if let run = observed {
@@ -387,16 +396,24 @@ final class IOSPhoneCoreDevice: NSObject {
     setState(["phase": "starting", "stage": "pairing", "code": "OK"])
     starter = Task { [weak self, weak run] in
       guard let self, let run else { return }
-      let servicePort = await self.port()
+      // autodisable7: resolve the endpoint first. Direct mode dials 62078 and
+      // must not wait on the loopback Bonjour port browse (or its 0 gate).
+      let endpoint = IOSPhoneEndpoint.resolve()
+      NSLog("[dsh-app] autodisable7 phone begin mode=%@ host=%@ allowDDIMount=%@",
+        endpoint.direct ? "direct" : "loopback", endpoint.host, allowDDIMount ? "true" : "false")
+      let servicePort = endpoint.direct ? 62078 : await self.port()
       guard !Task.isCancelled, self.active === run, !run.stopping,
         run.pairingGeneration == self.pairing.generation, self.now() < run.deadline,
-        let native = self.native else { return }
+        let native = self.native else {
+        NSLog("[dsh-app] autodisable7 phone begin aborted before native start")
+        return
+      }
       guard servicePort != 0 else {
+        NSLog("[dsh-app] autodisable7 phone begin failed code=ERR_PHONE_CONFIGURATION port=0")
         run.failure = .init(code: "ERR_PHONE_CONFIGURATION"); run.terminal = true
         self.setState(["phase": "failed", "code": "ERR_PHONE_CONFIGURATION"]); return
       }
       do {
-        let endpoint = IOSPhoneEndpoint.resolve()
         let configuration: [String: Any] = [
           "runId": run.id, "host": endpoint.host,
           "port": endpoint.direct ? 62078 : servicePort,
@@ -422,11 +439,14 @@ final class IOSPhoneCoreDevice: NSObject {
         if run.handle != 0, run.handle != handle {
           run.fault = .protocolMismatch; run.failure = .init(code: "ERR_PHONE_CORE_PROTOCOL")
         } else { run.handle = handle }
+        NSLog("[dsh-app] autodisable7 phone native start status=%d handle=%llu", status, handle)
         if status != 0 || handle == 0 {
           run.failure = .init(code: Self.acceptanceCode(status)); run.terminal = true
           self.setState(["phase": "failed", "code": run.failure!.code])
         }
       } catch {
+        NSLog("[dsh-app] autodisable7 phone begin threw code=%@",
+          (error as? IOSPhonePairingError)?.code ?? "ERR_PHONE_CONFIGURATION")
         run.failure = .init(code: (error as? IOSPhonePairingError)?.code ?? "ERR_PHONE_CONFIGURATION")
         run.terminal = true
         self.setState(["phase": "failed", "code": run.failure!.code])
@@ -451,6 +471,13 @@ final class IOSPhoneCoreDevice: NSObject {
     if (kind == 2 || kind == 3), !confirmedTerminal {
       run.failure = .init(code: "ERR_PHONE_CORE_PROTOCOL"); stop(run); return
     }
+    // autodisable7: directDial/directHeartbeat/directTunnel/directRsd used to
+    // be decoded away and never logged, so a direct failure left no trace.
+    let directStages = [("directDial", event.directDial), ("directHeartbeat", event.directHeartbeat),
+      ("directTunnel", event.directTunnel), ("directRsd", event.directRsd)]
+      .filter { $0.1 == true }.map { $0.0 }.joined(separator: ",")
+    NSLog("[dsh-app] autodisable7 phone event kind=%d stage=%@ code=%@ direct=%@",
+      kind, event.stage ?? "-", event.code ?? "-", directStages.isEmpty ? "-" : directStages)
     if let value = event.vpnReachable { run.checks["vpnReachable"] = value }
     if let value = event.pairingVerified { run.checks["pairingVerified"] = value }
     if let value = event.lockdownReady { run.checks["lockdownReady"] = value }
