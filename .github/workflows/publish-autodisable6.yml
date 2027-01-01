@@ -1,0 +1,115 @@
+name: publish autodisable6
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ios-unsigned-ipa
+          path: dist
+          github-token: ${{ github.token }}
+          run-id: 53092386287
+      - name: Verify IPA and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ls -la dist
+          IPA="$(find dist -name '*.ipa' -print -quit)"
+          test -n "$IPA"
+          ASSET="dsh-go-2.3.0-ios-unsigned-autodisable6.ipa"
+          cp "$IPA" "$ASSET"
+          rm -rf verify && mkdir verify && unzip -q "$ASSET" -d verify
+          APP="$(find verify/Payload -maxdepth 1 -name '*.app' -print -quit)"
+          test -n "$APP"
+          export APP
+          python3 <<'PY'
+          import os, plistlib, struct, sys
+          app = os.environ['APP']
+          with open(os.path.join(app, 'Info.plist'), 'rb') as f:
+              info = plistlib.load(f)
+          print('Bundle ID:', info.get('CFBundleIdentifier'))
+          print('Version:', info.get('CFBundleShortVersionString'), '(%s)' % info.get('CFBundleVersion'))
+          print('MinimumOSVersion:', info.get('MinimumOSVersion'))
+          assert info.get('CFBundleIdentifier') == 'io.github.ccch1mneyyy.dshgo'
+          assert info.get('CFBundleShortVersionString') == '2.3.0'
+          assert str(info.get('CFBundleVersion')) == '7'
+          assert info.get('MinimumOSVersion') == '15.0'
+          exe = os.path.join(app, info['CFBundleExecutable'])
+          data = open(exe, 'rb').read()
+          base = 0
+          magic = struct.unpack_from('>I', data, 0)[0]
+          if magic in (0xCAFEBABE, 0xCAFEBABF):
+              n = struct.unpack_from('>I', data, 4)[0]
+              off = 8
+              for i in range(n):
+                  if magic == 0xCAFEBABF:
+                      cputype, sub, offset, size, align, res = struct.unpack_from('>IIQQII', data, off); off += 32
+                  else:
+                      cputype, sub, offset, size, align = struct.unpack_from('>IIIII', data, off); off += 20
+                  print('slice cputype=%#x offset=%d' % (cputype, offset))
+                  if cputype == 0x0100000C:
+                      base = offset
+              assert base, 'no arm64 slice'
+          else:
+              m, cputype = struct.unpack_from('<II', data, 0)
+              print('thin magic=%#x cputype=%#x' % (m, cputype))
+              assert cputype == 0x0100000C, 'not arm64'
+          m, cputype, sub, ftype, ncmds, sizeofcmds, flags, res = struct.unpack_from('<IIIIIIII', data, base)
+          assert cputype == 0x0100000C
+          print('Arch: arm64')
+          pos = base + 32
+          sig = None
+          for i in range(ncmds):
+              cmd, cmdsize = struct.unpack_from('<II', data, pos)
+              if cmd == 0x1D:
+                  dataoff, datasize = struct.unpack_from('<II', data, pos + 8)
+                  sig = (base + dataoff, datasize)
+              pos += cmdsize
+          ents = b''
+          if sig:
+              soff, ssize = sig
+              smagic, slen, count = struct.unpack_from('>III', data, soff)
+              print('code signature magic=%#x len=%d count=%d' % (smagic, slen, count))
+              for i in range(count):
+                  typ, offset = struct.unpack_from('>II', data, soff + 12 + i * 8)
+                  bmagic, blen = struct.unpack_from('>II', data, soff + offset)
+                  print('blob type=%d magic=%#x len=%d' % (typ, bmagic, blen))
+                  if typ in (5, 7):
+                      ents += data[soff + offset + 8: soff + offset + blen]
+          if ents:
+              print('Entitlements:', ents.decode('utf-8', 'replace'))
+          else:
+              print('No embedded entitlements (unsigned)')
+          for bad in (b'task_for_pid', b'platform-application', b'com.apple.private', b'dynamic-codesigning',
+                      b'get-task-allow', b'com.apple.developer'):
+              assert bad not in ents, 'private entitlement: %s' % bad
+          print('No private entitlements')
+          PY
+          SHA256="$(sha256sum "$ASSET" | awk '{print $1}')"
+          echo "SHA256: $SHA256"
+          cat > notes.md <<EOF
+          DSH Go 2.3.0 (7) iOS 未签名包（autodisable6），基于 v2.3.0 autodisable5。
+          ## 本版更新
+          - Direct Connection 免 LocalDevVPN 回环：导入电脑生成的 Lockdown 配对文件后，直连手机自身 Wi-Fi/热点 IP，走 lockdown → heartbeat → CoreDeviceProxy → RSD 挂载开发者镜像并手机操控，不占 VPN 槽位（Loon 可共存）。
+          - 导入自动分流：Lockdown → 直连、RemotePairing → 回环，导错有提示。
+          - 默认直连优先，手机操控页可切回环；无 Wi-Fi/热点或 iOS < 26.4 自动回退并说明原因。
+          - 诊断日志 direct* 事件。
+          ## 安装说明
+          - 未签名 IPA，需自行签名后安装（自签）。
+          - 未真机验证，请谨慎使用；DDI + XCTest 走直连无公开先例。
+          ## 核对
+          - Bundle ID: io.github.ccch1mneyyy.dshgo
+          - Version: 2.3.0 (7)
+          - MinimumOSVersion: 15.0
+          - Arch: arm64
+          - 无私有权限（private entitlements）
+          - SHA256: $SHA256
+          EOF
+          gh release create v2.3.0-autodisable6 "$ASSET" --repo "$GITHUB_REPOSITORY" --target ios/autodisable1 \
+            --title "DSH Go 2.3.0 (7) iOS unsigned autodisable6" --notes-file notes.md
