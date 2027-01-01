@@ -13,7 +13,7 @@ jobs:
           name: ios-unsigned-ipa
           path: dist
           github-token: ${{ github.token }}
-          run-id: 53081678609
+          run-id: 53082036438
       - name: Verify IPA and publish release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -95,7 +95,7 @@ jobs:
           echo "SHA256: $SHA256"
           cat > notes.md <<EOF
           DSH Go 2.3.0 (6) iOS 未签名包（autodisable5），基于 v2.3.0 autodisable4。
-          ## 本版更新（七项）
+          ## 本版更新（八项）
           - 冷启动提速。
           - 插件页状态同步。
           - 插件页加载提速。
@@ -103,6 +103,7 @@ jobs:
           - 语音识别回退：语音识别不可用时自动回退。
           - DeepSeek 官方账号登录状态刷新，修复登录卡住。
           - DeepSeek 登录第二阶段「正在准备登录」卡住修复。
+          - 弹窗自动允许，设置中可切换手动审核开关。
           ## 安装说明
           - 未签名 IPA，需自行签名后安装（自签）。
           - 未真机验证，请谨慎使用。
