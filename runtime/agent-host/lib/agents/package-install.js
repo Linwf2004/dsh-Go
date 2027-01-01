@@ -1,8 +1,9 @@
 // Package-manager processes shared by local SDK and global CLI installation.
 import { execFile, spawn } from 'node:child_process';
-import { accessSync, constants, existsSync, realpathSync, statSync } from 'node:fs';
+import { accessSync, chmodSync, constants, existsSync, mkdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve, sep } from 'node:path';
+import { gunzipSync } from 'node:zlib';
 import { promisify } from 'node:util';
 import { dedupePathEntries, injectNodeDir, pathKeyOf, splitPathEnv } from './cli-env.js';
 import { cleanAgentDiagnostic } from './diagnostics.js';
@@ -10,7 +11,7 @@ import { cleanAgentDiagnostic } from './diagnostics.js';
 const NPMJS = 'https://registry.npmjs.org/';
 const MIRROR = 'https://registry.npmmirror.com/';
 const NETWORK_ERRORS = new Set(['ETIMEDOUT', 'ESOCKETTIMEDOUT', 'ECONNRESET', 'ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'ENETUNREACH']);
-const DOWNLOAD_ERRORS = new Set([...NETWORK_ERRORS, 'E502', 'E503', 'E504', 'ERR_PNPM_FETCH_502', 'ERR_PNPM_FETCH_503', 'ERR_PNPM_FETCH_504']);
+const DOWNLOAD_ERRORS = new Set([...NETWORK_ERRORS, 'E502', 'E503', 'E504', 'ERR_PNPM_FETCH_502', 'ERR_PNPM_FETCH_503', 'ERR_PNPM_FETCH_504', 'ERR_SSL_WRONG_VERSION_NUMBER']);
 const STOP_GRACE_MS = 1000;
 
 /** Prefer JS entry points so Windows paths never pass through cmd.exe. */
@@ -176,10 +177,87 @@ async function canUseMirror(manager, packages, options) {
   return registry.code === 0 && registry.stdout.replace(/\/?$/, '/') === NPMJS;
 }
 
+// autodisable8: the iOS payload ships NodeMobile + the composed runtime but
+// no npm (composition only carries dsh's own dependencies), and the guest
+// PATH has no npm either, so agent installs died at "npm was not found".
+// Bootstrap the pinned npm once into ~/.local and run it on this Node.
+const BOOTSTRAP_NPM_VERSION = '11.9.0';
+
+function extractTarGz(buffer, destination) {
+  const tar = gunzipSync(buffer);
+  let offset = 0, longName;
+  while (offset + 512 <= tar.length) {
+    const header = tar.subarray(offset, offset + 512);
+    if (header.every(byte => byte === 0)) break;
+    const text = (start, length) => header.subarray(start, start + length).toString('utf8').replace(/\0.*$/s, '');
+    const size = parseInt(text(124, 12).trim() || '0', 8) || 0;
+    const type = String.fromCharCode(header[156] || 48);
+    const prefix = text(345, 155);
+    let name = longName ?? (prefix ? `${prefix}/${text(0, 100)}` : text(0, 100));
+    longName = undefined;
+    const body = tar.subarray(offset + 512, offset + 512 + size);
+    offset += 512 + Math.ceil(size / 512) * 512;
+    if (type === 'L') { longName = body.toString('utf8').replace(/\0.*$/s, ''); continue; }
+    if (type === 'x' || type === 'g') continue;
+    name = name.replace(/^\.\//, '').replace(/^package\//, '');
+    if (!name || name.endsWith('/')) continue;
+    const target = resolve(destination, name);
+    if (target !== destination && !target.startsWith(destination + sep)) continue;
+    if (type !== '0' && type !== '\0') continue;
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, body);
+    const mode = parseInt(text(100, 8).trim() || '644', 8);
+    if (mode & 0o111) { try { chmodSync(target, 0o755); } catch { /* JS entries run via Node anyway. */ } }
+  }
+}
+
+async function bootstrapNpm({ signal, onProgress }) {
+  const root = join(homedir(), '.local', 'share', 'dsh-go', `npm-${BOOTSTRAP_NPM_VERSION}`);
+  const cli = join(root, 'bin', 'npm-cli.js');
+  const manager = () => ({ name: 'npm', file: process.execPath, args: [cli, '--prefix', join(homedir(), '.local')] });
+  if (existsSync(cli)) return manager();
+  const urls = [
+    `${NPMJS}npm/-/npm-${BOOTSTRAP_NPM_VERSION}.tgz`,
+    `${MIRROR}npm/-/npm-${BOOTSTRAP_NPM_VERSION}.tgz`,
+  ];
+  let lastError;
+  for (const url of urls) {
+    try {
+      onProgress?.({ stage: 'output', manager: 'npm', text: `autodisable8 bootstrap npm ${BOOTSTRAP_NPM_VERSION} from ${new URL(url).host}` });
+      const response = await fetch(url, { signal });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const staging = `${root}.tmp-${process.pid}`;
+      rmSync(staging, { recursive: true, force: true });
+      mkdirSync(staging, { recursive: true });
+      extractTarGz(Buffer.from(await response.arrayBuffer()), staging);
+      if (!existsSync(join(staging, 'bin', 'npm-cli.js'))) throw new Error('npm tarball has no bin/npm-cli.js');
+      rmSync(root, { recursive: true, force: true });
+      mkdirSync(dirname(root), { recursive: true });
+      renameSync(staging, root);
+      onProgress?.({ stage: 'output', manager: 'npm', text: `autodisable8 bootstrap npm ready at ${cli}` });
+      return manager();
+    } catch (error) {
+      lastError = error;
+      if (signal?.aborted) throw error;
+    }
+  }
+  throw lastError ?? new Error('npm bootstrap failed');
+}
+
 /** Completion is reported by the caller after checking its installed component. */
 export async function installPackages(packages, { directory, global = false, signal, onProgress, env = process.env } = {}) {
-  const manager = managerCommand('npm', { env }) ?? (global ? undefined : managerCommand('pnpm', { env }));
-  if (!manager) return { code: null, tail: [global ? 'npm was not found on this host.' : 'Neither npm nor pnpm was found on this host.'] };
+  let manager = managerCommand('npm', { env }) ?? (global ? undefined : managerCommand('pnpm', { env }));
+  if (!manager) {
+    try {
+      manager = await bootstrapNpm({ signal, onProgress });
+    } catch (error) {
+      return { code: null, tail: [
+        global ? 'npm was not found on this host.' : 'Neither npm nor pnpm was found on this host.',
+        `autodisable8 bootstrap npm failed: ${cleanAgentDiagnostic(error?.message ?? String(error))}`,
+        `autodisable8 diag platform=${process.platform} arch=${process.arch} execPath=${process.execPath} home=${homedir()} path=${env[pathKeyOf(env)] ?? ''}`,
+      ] };
+    }
+  }
   const progress = (stage, details = {}) => onProgress?.({ stage, manager: manager.name, ...details });
   progress('starting');
   const options = { cwd: directory, signal, env };

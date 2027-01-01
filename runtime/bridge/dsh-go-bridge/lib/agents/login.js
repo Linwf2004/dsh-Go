@@ -9,6 +9,7 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { accessSync, closeSync, constants, existsSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, normalize, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { stripVTControlCharacters } from 'node:util';
@@ -162,7 +163,11 @@ function hostCommand(name, label, shimEntry, { overridePath, env, locateExecutab
     } catch { /* fall through to manual PATH scan */ }
   }
   const names = isWin ? [`${name}.exe`, `${name}.cmd`, `${name}.bat`] : [name];
-  for (const directory of splitPathEnv(rawPath)) {
+  // autodisable8: bootstrapped npm installs globals into ~/.local/bin, which
+  // the iOS guest PATH does not carry; detection must look there too.
+  const scanDirs = isWin ? splitPathEnv(rawPath)
+    : [...splitPathEnv(rawPath), join(homedir(), '.local', 'bin'), '/usr/local/bin'];
+  for (const directory of scanDirs) {
     if (isWin && /(?:^|[\\/])microsoft[\\/]windowsapps(?:[\\/]|$)/i.test(directory)) continue;
     for (const file of names.map(each => join(directory, each))) {
       const resolved = launchableFromFile(file, shimEntry);
