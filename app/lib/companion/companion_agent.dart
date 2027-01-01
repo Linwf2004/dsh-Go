@@ -23,6 +23,7 @@ import '../state/agent_known_state.dart' show knownAgentsProvider;
 import '../state/agent_settings_state.dart' show agentHostDefaultsProvider, readAgentChatDefaults;
 import '../state/android_features.dart';
 import '../state/hosts_state.dart';
+import '../state/manual_review_state.dart';
 import '../state/models_state.dart';
 import '../state/read_list_identity.dart';
 import '../state/run_pulse.dart' show estimateTokens;
@@ -315,6 +316,12 @@ class CompanionAgent extends ChangeNotifier {
     final effectiveCallId = callId ?? request.id;
     if (!_current(run) || run.cancelledToolCalls.contains(effectiveCallId)) {
       return CompanionHiveApprovalDecision.deny;
+    }
+    // autodisable5: 手动审核关（默认）时 Hive 审批自动允许，不弹窗。
+    final ref = _ref;
+    if (ref == null || !manualReviewEnabled(ref)) {
+      logAutoAllow('hive-approval');
+      return CompanionHiveApprovalDecision.allowOnce;
     }
     final previous = run.hiveApprovalCompleter;
     if (previous != null && !previous.isCompleted) {

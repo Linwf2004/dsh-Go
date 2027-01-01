@@ -19,6 +19,7 @@ import '../../state/connection_state.dart';
 import '../../state/easter_egg_state.dart';
 import '../../state/engine_settings_state.dart';
 import '../../state/features_state.dart';
+import '../../state/manual_review_state.dart';
 import '../../state/hosts_state.dart';
 import '../../state/phone_state.dart';
 import '../../state/plugins_state.dart';
@@ -243,6 +244,15 @@ class SettingsScreen extends ConsumerWidget {
                   onTap: () => _push(context, const SystemActionsPage()),
                 ),
             if (!desktop) ...nativeSettingsItems(context, ref, groups: const ['phone'], tint: SettingsHues.abilities),
+            // autodisable5: 默认关 = AI 审批弹窗自动允许；打开后恢复逐次弹窗审核。
+            SettingsSwitchTile(
+              icon: AppIcons.phoneControl,
+              tint: SettingsHues.abilities,
+              title: '手动审核',
+              subtitle: '关：手机操控、工具/命令等审批自动允许，不弹窗。开：每次弹窗由你允许或拒绝。系统权限弹窗不受影响。',
+              value: ref.watch(manualReviewProvider).value ?? false,
+              onChanged: (v) => unawaited(ref.read(manualReviewProvider.notifier).set(v)),
+            ),
             SettingsTile(
               icon: AppIcons.webSearch,
               tint: SettingsHues.abilities,

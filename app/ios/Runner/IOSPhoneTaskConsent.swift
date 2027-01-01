@@ -120,11 +120,16 @@ final class IOSPhoneTaskConsent {
     }
     // Only the first grant requires our UI. Reusing an owned task must not
     // wait for this app and pull the person out of the target again.
-    guard live(), await waitForForeground(request, current: live), live() else { return false }
-    let granted = await actions.confirm(request, title: "允许 AI 操控这台手机？",
+    // autodisable5: 手动审核关时自动允许，不等回前台、不弹窗（锁屏仍不授权）。
+    let auto = ManualReview.autoAllow("phone-task-grant")
+    if !auto {
+      guard live(), await waitForForeground(request, current: live), live() else { return false }
+    }
+    let granted = auto ? live() : await actions.confirm(request, title: "允许 AI 操控这台手机？",
       detail: "授权本次对话接下来最多 30 分钟的手机操控任务。AI 可读取屏幕、打开应用、点击、滚动和输入普通文字；本任务内不再逐次弹窗，也不需要反复返回 DSH Go。\n\n密码、验证码和支付步骤仍交给你处理。关闭连接、暂停或结束任务会撤销授权；切到其他 App 后由系统持续任务接续，系统仍可能中断后台工作。\n\n首次动作：\n" + detail,
       allow: "允许 30 分钟", deny: "拒绝", preview: preview)
-    guard granted, live(), foreground, let now = self.now(), now.isFinite, now >= 0,
+    guard granted, live(), auto ? UIApplication.shared.isProtectedDataAvailable : foreground,
+      let now = self.now(), now.isFinite, now >= 0,
       (now + 30 * 60).isFinite, now + 30 * 60 > now else { return false }
     grantOwner = owner; grantedAt = now; grantedUntil = now + 30 * 60; lastGrantSample = now
     watchGrant()

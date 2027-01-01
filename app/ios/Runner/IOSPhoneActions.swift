@@ -5,6 +5,20 @@ import EventKitUI
 import MessageUI
 import UserNotifications
 
+/// autodisable5: 设置「手动审核」默认关。关 = 审批弹窗自动允许不弹窗；
+/// 开 = 原弹窗逐次审核。键与 Dart SharedPreferences 'manual_review' 同源
+/// （iOS 上即 UserDefaults "flutter.manual_review"）。系统级权限弹窗不受此控制。
+enum ManualReview {
+  static var enabled: Bool {
+    UserDefaults.standard.object(forKey: "flutter.manual_review") as? Bool ?? false
+  }
+  static func autoAllow(_ kind: String) -> Bool {
+    guard !enabled else { return false }
+    NSLog("[dsh-app] autodisable5 auto-allow %@", kind)
+    return true
+  }
+}
+
 struct IOSPhoneRequest: Decodable {
   struct Owner: Decodable { let sessionId: String; let callId: String }
   struct Action: Decodable {
@@ -255,6 +269,12 @@ final class IOSPhoneActions: NSObject, EKEventEditViewDelegate, MFMessageCompose
     defer { if confirmationID == confirmation { confirmationID = nil; requestId = nil; calendarStore = nil } }
     let detail: String
     do { detail = try describe(request.action) } catch { return .failure("手机动作参数无效或 iOS 不支持。") }
+    if ManualReview.autoAllow("phone-action") {
+      guard current(), foreground, await authorize(), current(), foreground else {
+        return .failure("确认对应的原任务已经结束，未执行动作。")
+      }
+      return await perform(request.action, id: request.id, validate: validate)
+    }
     let controller = IOSPhoneApproval(detail: detail) { [weak self] allowed in
       guard let self, self.requestId == request.id, self.confirmationID == confirmation,
         !self.confirmationAnswered else { return }
@@ -282,6 +302,7 @@ final class IOSPhoneActions: NSObject, EKEventEditViewDelegate, MFMessageCompose
     waitsForever: Bool = false, preview: Data? = nil
   ) async -> Bool {
     guard foreground else { return false }
+    if ManualReview.autoAllow("confirm:\(title)") { return true }
     requestId = request.id
     let confirmation = UUID(); confirmationID = confirmation; confirmationAnswered = false
     defer { if confirmationID == confirmation { confirmationID = nil; requestId = nil } }

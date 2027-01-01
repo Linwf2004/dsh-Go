@@ -16,6 +16,7 @@ import 'attachments.dart';
 import 'chat_error_text.dart';
 import 'connection_state.dart';
 import 'hosts_state.dart';
+import 'manual_review_state.dart';
 import 'models_state.dart';
 import 'notify_state.dart' show appForegroundProvider, callChatProvider, chatAlertsProvider;
 import 'run_pulse.dart';
@@ -1131,7 +1132,9 @@ class ChatController extends Notifier<ChatState> {
   /// answered once.
   void _trackApprovals(DshEvent event) {
     switch (event) {
-      case ApprovalRequestedEvent(:final request) when _autoApprove:
+      // autodisable5: 手动审核关（默认）时工具/命令审批自动允许，不出审批卡。
+      case ApprovalRequestedEvent(:final request) when _autoApprove || !manualReviewEnabled(ref):
+        if (!_autoApprove) logAutoAllow('tool-approval:${request.toolName}');
         unawaited(_autoAllow(request));
       case HostRequestCancelledEvent(:final eventId) when _autoAnswered.contains(eventId):
         _autoAnswered = Set.unmodifiable({..._autoAnswered}..remove(eventId));
