@@ -72,6 +72,8 @@ struct ConfigWire {
     pairing_file: Option<String>,
     host: String,
     port: u16,
+    #[serde(default)]
+    mode: Option<String>,
     ddi_cache: Option<ddi::DdiCache>,
     #[serde(rename = "allowDDIMount", default)]
     allow_ddi_mount: bool,
@@ -82,6 +84,8 @@ struct ByteConfigWire {
     run_id: String,
     host: String,
     port: u16,
+    #[serde(default)]
+    mode: Option<String>,
     ddi_cache: Option<ddi::DdiCache>,
     #[serde(rename = "allowDDIMount", default)]
     allow_ddi_mount: bool,
@@ -89,7 +93,7 @@ struct ByteConfigWire {
 impl From<ByteConfigWire> for ConfigWire {
     fn from(value: ByteConfigWire) -> Self {
         Self { run_id: value.run_id, pairing_base64: None, pairing_file: None,
-            host: value.host, port: value.port, ddi_cache: value.ddi_cache,
+            host: value.host, port: value.port, mode: value.mode, ddi_cache: value.ddi_cache,
             allow_ddi_mount: value.allow_ddi_mount }
     }
 }
@@ -98,6 +102,7 @@ struct Config {
     pairing: Option<pairing::PairingInput>,
     host: String,
     port: u16,
+    direct: bool,
     ddi_cache: Option<ddi::DdiCache>,
     allow_ddi_mount: bool,
 }
@@ -109,23 +114,36 @@ impl Config {
     }
     fn parse_bytes(bytes: &[u8], pairing: &[u8]) -> Option<Self> {
         if bytes.is_empty() || bytes.len() > MAX_CONFIG
-            || pairing.is_empty() || pairing.len() > pairing::MAX_PAIRING { return None; }
+            || pairing.is_empty() || pairing.len() > pairing::MAX_LOCKDOWN_PAIRING { return None; }
         let wire: ByteConfigWire = serde_json::from_slice(bytes).ok()?;
         Self::from_wire(wire.into(), Some(pairing))
     }
     fn from_wire(wire: ConfigWire, pairing_bytes: Option<&[u8]>) -> Option<Self> {
         let host: std::net::IpAddr = wire.host.parse().ok()?;
+        let direct = match wire.mode.as_deref() {
+            None | Some("loopback") => false,
+            Some("direct") => true,
+            _ => return None,
+        };
+        let self_route = if direct {
+            matches!(host, std::net::IpAddr::V4(v4) if v4.is_private() || v4.is_link_local())
+                && wire.port == 62078
+        } else {
+            host.is_loopback() || wire.host == "10.7.0.1"
+        };
         if uuid::Uuid::parse_str(&wire.run_id).is_err() || wire.run_id.contains('\0')
-            || !(host.is_loopback() || wire.host == "10.7.0.1") || wire.port == 0
+            || !self_route || wire.port == 0
             || wire.ddi_cache.as_ref().is_some_and(|cache| !cache.valid()) {
             return None;
         }
         Some(Self { run_id: wire.run_id,
             pairing: Some(match pairing_bytes {
+                Some(bytes) if direct => pairing::PairingInput::from_bytes_direct(bytes)?,
                 Some(bytes) => pairing::PairingInput::from_bytes(bytes)?,
+                None if direct => return None,
                 None => pairing::PairingInput::parse(wire.pairing_base64, wire.pairing_file)?,
             }),
-            host: wire.host, port: wire.port, ddi_cache: wire.ddi_cache,
+            host: wire.host, port: wire.port, direct, ddi_cache: wire.ddi_cache,
             allow_ddi_mount: wire.allow_ddi_mount })
     }
 }
@@ -537,7 +555,7 @@ async fn run(mut config: Config, callback: EventCallback, handle: u64, control: 
     let connected = tokio::select! {
         biased;
         _ = cancelled(&mut stopped) => { completion.stopped = true; return completion; },
-        result = tokio::time::timeout(Duration::from_secs(90), connect_tunnel_reporting(pairing, &config.host, config.port,
+        result = tokio::time::timeout(Duration::from_secs(90), connect_tunnel_reporting(pairing, &config.host, config.port, config.direct,
             |field| { let mut event = json!({"stage":"tunnel"}); event[field] = true.into(); emit_event(callback, handle, &config.run_id, 0, event); }
         )) => result.unwrap_or(Err(crate::TUNNEL)),
     };

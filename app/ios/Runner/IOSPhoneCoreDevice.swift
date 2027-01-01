@@ -396,16 +396,19 @@ final class IOSPhoneCoreDevice: NSObject {
         self.setState(["phase": "failed", "code": "ERR_PHONE_CONFIGURATION"]); return
       }
       do {
+        let endpoint = IOSPhoneEndpoint.resolve()
         let configuration: [String: Any] = [
-          "runId": run.id, "host": "10.7.0.1", "port": servicePort,
+          "runId": run.id, "host": endpoint.host,
+          "port": endpoint.direct ? 62078 : servicePort,
+          "mode": endpoint.direct ? "direct" : "loopback",
           "allowDDIMount": allowDDIMount,
           "ddiCache": self.cache.nativeConfiguration(),
         ]
         let encoded = try JSONSerialization.data(withJSONObject: configuration)
         guard encoded.count <= 96 * 1024 else { throw IOSPhonePairingError.tooLarge }
         let (status, handle) = try { () throws -> (Int32, UInt64) in
-          let record = try self.pairing.load()
-          guard !record.isEmpty, record.count <= IOSPhonePairingRecord.maximumBytes else {
+          let record = endpoint.direct ? try self.pairing.loadLockdown() : try self.pairing.load()
+          guard !record.isEmpty, record.count <= IOSPhoneLockdownRecord.maximumBytes else {
             throw IOSPhonePairingError.tooLarge
           }
           // End this local hold at synchronous start. The store may deliberately

@@ -11,6 +11,8 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use crate::{Failure, PAIRING};
 
 pub(crate) const MAX_PAIRING: usize = 64 * 1024;
+/// Lockdown records carry several certificates; allow more room (autodisable6).
+pub(crate) const MAX_LOCKDOWN_PAIRING: usize = 256 * 1024;
 pub(crate) const MAX_PAIRING_BASE64: usize = 4 * MAX_PAIRING.div_ceil(3);
 
 /// Each owned field cleans itself even when deserialization fails before the
@@ -69,6 +71,8 @@ impl Drop for PairingRecord {
 
 pub(crate) enum PairingInput {
     Memory(PairingRecord),
+    /// Classic lockdown record bytes for Direct Connection (autodisable6).
+    Direct(SecretData),
     // Compatibility for the old XCTest ABI only. New Swift callers use Memory.
     LegacyFile(String),
 }
@@ -78,6 +82,21 @@ impl PairingInput {
     /// fields; no raw plist, base64 or caller pointer is retained.
     pub(crate) fn from_bytes(bytes: &[u8]) -> Option<Self> {
         Some(Self::Memory(validate(bytes).ok()?))
+    }
+
+    pub(crate) fn from_bytes_direct(bytes: &[u8]) -> Option<Self> {
+        if bytes.is_empty() || bytes.len() > MAX_LOCKDOWN_PAIRING {
+            return None;
+        }
+        idevice::pairing_file::PairingFile::from_bytes(bytes).ok()?;
+        Some(Self::Direct(SecretData::new(bytes.to_vec())))
+    }
+
+    pub(crate) fn direct_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Direct(data) => Some(&data.0),
+            _ => None,
+        }
     }
 
     pub(crate) fn parse(base64: Option<SecretString>, file: Option<String>) -> Option<Self> {
@@ -111,6 +130,7 @@ impl PairingInput {
 
     pub(crate) async fn load(self) -> Result<PairingRecord, Failure> {
         match self {
+            Self::Direct(_) => Err(PAIRING),
             Self::Memory(record) => Ok(record),
             Self::LegacyFile(path) => {
                 let file = tokio::fs::OpenOptions::new().read(true)

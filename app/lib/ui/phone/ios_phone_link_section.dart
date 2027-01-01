@@ -23,6 +23,7 @@ String phoneLinkFailureText(L10n l10n, String code) => switch (code) {
   'ERR_PHONE_BUSY' => l10n.iosPhoneLinkErrorBusy,
   'ERR_PHONE_FOREGROUND_REQUIRED' || 'ERR_PHONE_CLIPBOARD_FOREGROUND_REQUIRED' => l10n.iosPhoneLinkErrorForeground,
   'ERR_PHONE_PAIRING_INVALID' || 'ERR_PHONE_PAIRING_TOO_LARGE' => l10n.iosPhoneLinkErrorPairingInvalid,
+  'ERR_PHONE_PAIRING_WRONG_KIND' => '这份文件既不是 Lockdown 配对（直连用，电脑 idevice_pair 生成），也不是 RemotePairing 配对（回环用），导错了。',
   'ERR_PHONE_PAIRING_STORAGE' => l10n.iosPhoneLinkErrorStorage,
   'ERR_PHONE_PAIRING_LOCKED' => l10n.iosPhoneLinkPairingLocked,
   'ERR_PHONE_PAIRING_REQUIRED' || 'ERR_PHONE_LINK_DISABLED' => l10n.iosPhoneLinkErrorPairingRequired,
@@ -107,7 +108,7 @@ class PhoneLinkSection extends ConsumerWidget {
       );
     }
 
-    final paired = status.pairingPresent;
+    final paired = status.pairingPresent || status.lockdownPairingPresent;
     // The last connection never confirmed it closed: nothing connects again until the app restarts.
     final faulted = status.phase == PhoneLinkPhase.faulted;
     final checked = !faulted && (view.checked || (status.lastCheck != null && status.lastCheckCode == 'OK'));
@@ -175,6 +176,25 @@ class PhoneLinkSection extends ConsumerWidget {
               onPressed: busy ? null : () => run(PhoneLinkStep.migratePairing),
             ),
           ),
+        ListPageRow(
+          icon: AppIcons.apiKey,
+          title: '连接方式：${status.connectionMode == 'direct' ? '直连（免回环）' : '回环（LocalDevVPN）'}',
+          subtitle: status.connectionMode == 'direct'
+              ? switch (status.directUnavailableReason) {
+                  'no-lockdown-record' => '还没有 Lockdown 配对文件：电脑 idevice_pair 生成后在第 1 步导入；现在先走回环。',
+                  'ios-too-old' => '直连需要 iOS 26.4+，这台系统太旧，请走回环。',
+                  'no-wifi-or-hotspot' => '没检测到 Wi-Fi/个人热点地址，直连用不了：连 Wi-Fi 或开个人热点，或切回环。',
+                  _ => '无需 LocalDevVPN，挂镜像与操控走直连。',
+                }
+              : '经 LocalDevVPN 本地回环连接。点右侧可切直连（需 Lockdown 配对 + iOS 26.4+ + Wi-Fi/热点）。',
+          subtitleMaxLines: 3,
+          trailing: FixButton(
+            label: status.connectionMode == 'direct' ? '切回环' : '切直连',
+            onPressed: busy
+                ? null
+                : () => unawaited(link.setConnectionMode(status.connectionMode == 'direct' ? 'loopback' : 'direct')),
+          ),
+        ),
         PhoneStepRow(
           step: 2,
           done: status.enabled,

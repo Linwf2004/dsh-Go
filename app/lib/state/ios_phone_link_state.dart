@@ -110,6 +110,17 @@ class PhoneLinkController extends Notifier<PhoneLinkView> {
     if (result.status == null) unawaited(refresh());
   }
 
+  Future<void> setConnectionMode(String mode) async {
+    final api = _api;
+    if (api == null || state.busy) return;
+    try {
+      final result = await api.setConnectionMode(mode);
+      if (result.status != null) _show(result.status!);
+    } on Object {
+      // Native side unavailable; the row stays as it was.
+    }
+  }
+
   Future<void> cancel() async {
     try {
       await _api?.cancelPreparation();

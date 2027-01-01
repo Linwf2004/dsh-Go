@@ -75,6 +75,9 @@ final class IOSPhoneLink: NSObject, FlutterStreamHandler, @preconcurrency UIDocu
       "schema": 1, "enabled": enabled, "buildAvailable": available,
       "defaultBackend": "coredevice", "xctestEnabled": xctestEnabled, "appRoutes": appRoutes,
       "pairing": pairing.status(), "legacyPairingNeedsMigration": legacyPresent,
+      "connectionMode": IOSPhoneEndpoint.preferredMode,
+      "lockdownPairingPresent": pairing.hasLockdownRecord,
+      "directUnavailableReason": IOSPhoneEndpoint.directUnavailableReason ?? NSNull(),
       "connection": core.state, "connected": core.isReady, "lastCheck": lastCheck,
       "ddiCache": cache.status(preferredVariant: neededDDIVariant), "operationPending": operationID != nil, "progress": progress,
       "clipboard": IOSPhoneClipboard.shared.status(),
@@ -135,7 +138,7 @@ final class IOSPhoneLink: NSObject, FlutterStreamHandler, @preconcurrency UIDocu
           message: "配对凭据可以连接本机开发者服务，用于读屏、触摸和输入。每个手机任务首次需要批准，授权最多 30 分钟；可随时暂停、关闭连接或清除凭据。",
           choices: [("enable", "启用"), ("cancel", "取消")])
         guard allowed == "enable", self.current(id), self.foreground else { return self.answer(false, code: "ERR_PHONE_CANCELLED") }
-        guard self.pairing.hasRecord, !self.legacyPresent else { return self.answer(false, code: "ERR_PHONE_PAIRING_REQUIRED") }
+        guard self.pairing.hasRecord || self.pairing.hasLockdownRecord, !self.legacyPresent else { return self.answer(false, code: "ERR_PHONE_PAIRING_REQUIRED") }
         self.invalidate(); self.defaults.set(true, forKey: "dsh.ios.phone.link.enabled")
         return self.answer(true)
       }
@@ -163,6 +166,12 @@ final class IOSPhoneLink: NSObject, FlutterStreamHandler, @preconcurrency UIDocu
       guard routes.count <= 512 else { reply(answer(false, code: "ERR_PHONE_ARGUMENTS")); return }
       invalidate(); defaults.set(routes, forKey: "dsh.ios.phone.app-routes")
       reply(answer(true)); emit()
+    case "setConnectionMode":
+      guard foreground, let mode = args["mode"] as? String,
+        ["direct", "loopback"].contains(mode) else { reply(answer(false, code: "ERR_PHONE_ARGUMENTS")); return }
+      invalidate()
+      defaults.set(mode, forKey: "dsh.ios.phone.connection-mode")
+      reply(answer(true)); emit()
     case "importPairing", "migrateLegacyPairing":
       guard !pairingReader.isBusy else { reply(answer(false, code: "ERR_PHONE_BUSY")); return }
       let migrate = call.method == "migrateLegacyPairing"
@@ -180,7 +189,18 @@ final class IOSPhoneLink: NSObject, FlutterStreamHandler, @preconcurrency UIDocu
         do {
           let record = try await self.pairingReader.read(url, scoped: !migrate, ownerID: id)
           guard self.current(id), self.foreground else { return self.answer(false, code: "ERR_PHONE_CANCELLED") }
-          try self.pairing.replace(record, storage: storage)
+          // Two kinds, never mixed: lockdown -> direct, RemotePairing -> loopback.
+          let dictionary = (try? PropertyListSerialization.propertyList(
+            from: record, options: [], format: nil)) as? [String: Any] ?? [:]
+          if IOSPhoneLockdownRecord.isLockdown(dictionary) {
+            try self.pairing.replaceLockdown(record, storage: storage)
+            self.defaults.set("direct", forKey: "dsh.ios.phone.connection-mode")
+          } else if IOSPhoneLockdownRecord.isRemotePairing(dictionary) {
+            try self.pairing.replace(record, storage: storage)
+            self.defaults.set("loopback", forKey: "dsh.ios.phone.connection-mode")
+          } else {
+            return self.answer(false, code: "ERR_PHONE_PAIRING_WRONG_KIND")
+          }
           if migrate { try self.removeLegacy() }
           return self.answer(true)
         } catch { return self.answer(false, code: self.safeCode(error)) }
@@ -188,7 +208,7 @@ final class IOSPhoneLink: NSObject, FlutterStreamHandler, @preconcurrency UIDocu
     case "downloadDDI":
       begin(reply) { [weak self] id in
         guard let self else { return ["ok": false, "code": "ERR_PHONE_CANCELLED"] }
-        guard self.enabled, self.pairing.hasRecord, !self.legacyPresent else { return self.answer(false, code: "ERR_PHONE_LINK_DISABLED") }
+        guard self.enabled, self.pairing.hasRecord || self.pairing.hasLockdownRecord, !self.legacyPresent else { return self.answer(false, code: "ERR_PHONE_LINK_DISABLED") }
         guard !IOSPhoneControl.shared.hasActivePhoneTask else { return self.answer(false, code: "ERR_PHONE_BUSY") }
         let allowed = await self.ask(title: "下载本机开发者镜像？",
           message: "将从第三方 DeveloperDiskImage 镜像仓库下载约 17 MB 的固定校验镜像并缓存在本机。此步骤不需要 LocalDevVPN，可先在可访问 GitHub 的网络下完成，随后再切换 LocalDevVPN 挂载。",
@@ -211,7 +231,7 @@ final class IOSPhoneLink: NSObject, FlutterStreamHandler, @preconcurrency UIDocu
       begin(reply) { [weak self] id in
         guard let self else { return ["ok": false, "code": "ERR_PHONE_CANCELLED"] }
         let coreOwner = "settings:" + id.uuidString
-        guard self.enabled, self.pairing.hasRecord, !self.legacyPresent else { return self.answer(false, code: "ERR_PHONE_LINK_DISABLED") }
+        guard self.enabled, self.pairing.hasRecord || self.pairing.hasLockdownRecord, !self.legacyPresent else { return self.answer(false, code: "ERR_PHONE_LINK_DISABLED") }
         guard !IOSPhoneControl.shared.hasActivePhoneTask else { return self.answer(false, code: "ERR_PHONE_BUSY") }
         let targetVariant = self.neededDDIVariant ?? IOSPhoneDDICache.defaultVariant()
         var allowInlineDownload = false
@@ -467,11 +487,11 @@ private final class IOSPhonePairingFileReader {
         defer { close(descriptor) }
         var info = stat()
         guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
-          info.st_size > 0, info.st_size <= IOSPhonePairingRecord.maximumBytes else { throw IOSPhonePairingError.tooLarge }
+          info.st_size > 0, info.st_size <= IOSPhoneLockdownRecord.maximumBytes else { throw IOSPhonePairingError.tooLarge }
         let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: false)
-        guard let data = try handle.read(upToCount: IOSPhonePairingRecord.maximumBytes + 1),
-          !data.isEmpty, data.count <= IOSPhonePairingRecord.maximumBytes else { throw IOSPhonePairingError.tooLarge }
-        result = .success(try IOSPhonePairingRecord.normalized(data))
+        guard let data = try handle.read(upToCount: IOSPhoneLockdownRecord.maximumBytes + 1),
+          !data.isEmpty, data.count <= IOSPhoneLockdownRecord.maximumBytes else { throw IOSPhonePairingError.tooLarge }
+        result = .success(data)
       } catch { result = .failure(error) }
     }
     guard coordinationError == nil else { throw IOSPhonePairingError.invalid }

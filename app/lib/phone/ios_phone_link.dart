@@ -47,6 +47,9 @@ final class PhoneLinkStatus {
     this.downloadTotal = 0,
     this.clipboardPending = false,
     this.pasteMayHaveHappened = false,
+    this.connectionMode = 'direct',
+    this.lockdownPairingPresent = false,
+    this.directUnavailableReason,
   });
 
   /// The developer connection switch. A saved record doesn't turn it on.
@@ -103,6 +106,11 @@ final class PhoneLinkStatus {
   /// That paste may have reached the other app.
   final bool pasteMayHaveHappened;
 
+  /// autodisable6: 'direct' (no loopback VPN, lockdown record) or 'loopback'.
+  final String connectionMode;
+  final bool lockdownPairingPresent;
+  final String? directUnavailableReason;
+
   bool get downloading => downloadTotal > 0;
 
   factory PhoneLinkStatus.fromMap(Map<Object?, Object?> map) {
@@ -146,6 +154,9 @@ final class PhoneLinkStatus {
       downloadTotal: (progress['totalBytes'] as num?)?.toInt() ?? 0,
       clipboardPending: clipboard['pendingRestore'] == true,
       pasteMayHaveHappened: clipboard['pasteMayHaveBeenDispatched'] == true,
+      connectionMode: map['connectionMode'] as String? ?? 'direct',
+      lockdownPairingPresent: map['lockdownPairingPresent'] == true,
+      directUnavailableReason: map['directUnavailableReason'] as String?,
     );
   }
 }
@@ -171,6 +182,7 @@ abstract interface class PhoneLinkApi {
   Future<PhoneLinkResult> migrateLegacyPairing();
   Future<PhoneLinkResult> clearPairing();
   Future<PhoneLinkResult> setEnabled(bool enabled);
+  Future<PhoneLinkResult> setConnectionMode(String mode);
   Future<PhoneLinkResult> setXCTestEnabled(bool enabled);
   Future<PhoneLinkResult> checkConnection();
   Future<PhoneLinkResult> downloadDDI();
@@ -216,6 +228,8 @@ final class PhoneLinkChannel implements PhoneLinkApi {
   Future<PhoneLinkResult> clearPairing() => _call('clearPairing');
   @override
   Future<PhoneLinkResult> setEnabled(bool enabled) => _call('setEnabled', {'enabled': enabled});
+  @override
+  Future<PhoneLinkResult> setConnectionMode(String mode) => _call('setConnectionMode', {'mode': mode});
   @override
   Future<PhoneLinkResult> setXCTestEnabled(bool enabled) => _call('setXCTestEnabled', {'enabled': enabled});
   @override

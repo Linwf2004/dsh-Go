@@ -91,6 +91,7 @@ final class IOSPhoneSelfRunner {
     let pairingFile: String?
     let host: String
     let port: UInt16
+    let mode: String
     let runnerBundleId: String
     let targetBundleId: String
     let publicKeyBase64: String
@@ -266,14 +267,18 @@ final class IOSPhoneSelfRunner {
         let handshake = run.handshake, let native = self.native else { return }
       guard self.now() < run.deadline else { self.stop(run, reason: .timedOut); return }
       do {
+        let endpoint = IOSPhoneEndpoint.resolve()
         let config = Configuration(runId: run.id, pairingFile: self.pairingData == nil ? self.pairingURL.path : nil,
-          host: "10.7.0.1", port: port, runnerBundleId: self.runnerBundleId,
+          host: endpoint.host, port: endpoint.direct ? 62078 : port, mode: endpoint.direct ? "direct" : "loopback",
+          runnerBundleId: self.runnerBundleId,
           targetBundleId: self.targetBundleId, publicKeyBase64: handshake.publicKeyBase64)
         let bytes = try JSONEncoder().encode(config)
         guard bytes.count <= 96 * 1024 else { throw IOSPhonePairingError.tooLarge }
         let handle = try { () throws -> UInt64 in
-          let record = try self.pairingData?()
-          if let count = record?.count, count == 0 || count > IOSPhonePairingRecord.maximumBytes {
+          let record = endpoint.direct
+            ? try IOSPhonePairingStore.shared.loadLockdown()
+            : try self.pairingData?()
+          if let count = record?.count, count == 0 || count > IOSPhoneLockdownRecord.maximumBytes {
             throw IOSPhonePairingError.tooLarge
           }
           // Do not base64/JSON encode the record or reset a possibly shared
@@ -463,5 +468,56 @@ final class PhoneRemotePairingPort: NSObject, @preconcurrency NetServiceBrowserD
     services.forEach { $0.stop() }
     services.removeAll()
     continuation.resume(returning: port)
+  }
+}
+
+/// Connection mode (autodisable6): direct (no loopback VPN) when a lockdown
+/// record exists, iOS >= 26.4 and a Wi-Fi/hotspot address is present;
+/// otherwise the LocalDevVPN loopback route. User choice persists in
+/// UserDefaults; "direct" is the default preference.
+enum IOSPhoneEndpoint {
+  struct Endpoint { let host: String; let direct: Bool }
+  static var preferredMode: String {
+    UserDefaults.standard.string(forKey: "dsh.ios.phone.connection-mode") ?? "direct"
+  }
+  static func resolve() -> Endpoint {
+    if preferredMode == "direct", IOSPhonePairingStore.shared.hasLockdownRecord,
+       #available(iOS 26.4, *), let host = directHost() {
+      return Endpoint(host: host, direct: true)
+    }
+    return Endpoint(host: "10.7.0.1", direct: false)
+  }
+  static var directUnavailableReason: String? {
+    if !IOSPhonePairingStore.shared.hasLockdownRecord { return "no-lockdown-record" }
+    if #available(iOS 26.4, *) {} else { return "ios-too-old" }
+    if directHost() == nil { return "no-wifi-or-hotspot" }
+    return nil
+  }
+  /// This phone's own Wi-Fi (en*) or hotspot (bridge100) IPv4.
+  static func directHost() -> String? {
+    var interfaces: UnsafeMutablePointer<ifaddrs>?
+    guard getifaddrs(&interfaces) == 0 else { return nil }
+    defer { freeifaddrs(interfaces) }
+    var wifi: String?
+    var hotspot: String?
+    var entry = interfaces
+    while let current = entry {
+      defer { entry = current.pointee.ifa_next }
+      guard let address = current.pointee.ifa_addr,
+        address.pointee.sa_family == sa_family_t(AF_INET) else { continue }
+      let flags = Int32(current.pointee.ifa_flags)
+      guard flags & IFF_UP != 0, flags & IFF_LOOPBACK == 0,
+        flags & IFF_POINTOPOINT == 0 else { continue }
+      let name = String(cString: current.pointee.ifa_name)
+      if ["utun", "ipsec", "pdp_ip", "awdl", "llw"].contains(where: { name.hasPrefix($0) }) { continue }
+      var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+      guard getnameinfo(address, socklen_t(address.pointee.sa_len), &host,
+        socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 else { continue }
+      let ip = String(cString: host)
+      if ip.hasPrefix("127.") || ip.hasPrefix("169.254.") { continue }
+      if name.hasPrefix("en"), wifi == nil { wifi = ip }
+      if name == "bridge100", hotspot == nil { hotspot = ip }
+    }
+    return wifi ?? hotspot
   }
 }

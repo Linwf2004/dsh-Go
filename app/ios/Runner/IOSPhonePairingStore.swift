@@ -45,6 +45,33 @@ enum IOSPhonePairingRecord {
   }
 }
 
+/// Classic lockdown pairing record for Direct Connection (autodisable6).
+/// Distinct from the RemotePairing record above: importing one kind must
+/// never be silently treated as the other.
+enum IOSPhoneLockdownRecord {
+  static let maximumBytes = 262_144
+  static let keys = ["DeviceCertificate", "HostPrivateKey", "HostCertificate",
+    "RootPrivateKey", "RootCertificate", "SystemBUID", "HostID", "WiFiMACAddress",
+    "EscrowBag", "UDID"]
+  static func isLockdown(_ dictionary: [String: Any]) -> Bool {
+    dictionary["HostCertificate"] != nil && dictionary["HostPrivateKey"] != nil
+      && dictionary["DeviceCertificate"] != nil
+  }
+  static func isRemotePairing(_ dictionary: [String: Any]) -> Bool {
+    dictionary["private_key"] != nil && dictionary["public_key"] != nil
+  }
+  static func normalized(_ data: Data) throws -> Data {
+    guard !data.isEmpty, data.count <= maximumBytes else { throw IOSPhonePairingError.tooLarge }
+    guard let value = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
+      let dictionary = value as? [String: Any], isLockdown(dictionary),
+      dictionary["HostID"] is String, dictionary["SystemBUID"] is String,
+      dictionary["WiFiMACAddress"] is String else { throw IOSPhonePairingError.invalid }
+    var canonical: [String: Any] = [:]
+    for key in keys { if let value = dictionary[key] { canonical[key] = value } }
+    return try PropertyListSerialization.data(fromPropertyList: canonical, format: .binary, options: 0)
+  }
+}
+
 @MainActor
 protocol IOSPhonePairingKeychain {
   func contains() throws -> Bool
@@ -55,10 +82,12 @@ protocol IOSPhonePairingKeychain {
 
 @MainActor
 final class IOSPhoneDeviceKeychain: IOSPhonePairingKeychain {
+  private let account: String
+  init(account: String = "current-device") { self.account = account }
   private var query: [String: Any] {
     [kSecClass as String: kSecClassGenericPassword,
      kSecAttrService as String: "io.github.ccch1mneyyy.dshgo.remote-pairing.v1",
-     kSecAttrAccount as String: "current-device",
+     kSecAttrAccount as String: account,
      kSecAttrSynchronizable as String: false]
   }
 
@@ -126,12 +155,18 @@ final class IOSPhonePairingStore {
   static let shared = IOSPhonePairingStore(keychain: IOSPhoneDeviceKeychain())
 
   private let keychain: IOSPhonePairingKeychain
+  private let lockdownKeychain: IOSPhonePairingKeychain
   private var sessionRecord: Data?
+  private var sessionLockdownRecord: Data?
   private var blocked = false
   private(set) var generation = UUID()
   var willChange: (() -> Void)?
 
-  init(keychain: IOSPhonePairingKeychain) { self.keychain = keychain }
+  init(keychain: IOSPhonePairingKeychain,
+       lockdownKeychain: IOSPhonePairingKeychain = IOSPhoneDeviceKeychain(account: "current-device-lockdown")) {
+    self.keychain = keychain
+    self.lockdownKeychain = lockdownKeychain
+  }
 
   /// Public status describes availability only; no key, identifier, original
   /// filename, base64, or credential digest leaves this object through status.
@@ -148,6 +183,35 @@ final class IOSPhonePairingStore {
   }
 
   var hasRecord: Bool { status()["present"] as? Bool == true }
+  var hasLockdownRecord: Bool {
+    if blocked { return false }
+    if sessionLockdownRecord != nil { return true }
+    return (try? lockdownKeychain.contains()) ?? false
+  }
+  func loadLockdown() throws -> Data {
+    guard !blocked else { throw IOSPhonePairingError.missing }
+    if let sessionLockdownRecord { return sessionLockdownRecord }
+    guard let record = try lockdownKeychain.read() else { throw IOSPhonePairingError.missing }
+    return try IOSPhoneLockdownRecord.normalized(record)
+  }
+  func replaceLockdown(_ input: Data, storage: Storage) throws {
+    let record = try IOSPhoneLockdownRecord.normalized(input)
+    blocked = true
+    generation = UUID()
+    let change = generation
+    willChange?()
+    guard generation == change else { throw IOSPhonePairingError.superseded }
+    switch storage {
+    case .device:
+      try lockdownKeychain.write(record)
+      sessionLockdownRecord = nil
+    case .session:
+      try lockdownKeychain.erase()
+      sessionLockdownRecord = record
+    }
+    guard generation == change else { throw IOSPhonePairingError.superseded }
+    blocked = false
+  }
 
   func load() throws -> Data {
     guard !blocked else { throw IOSPhonePairingError.missing }
@@ -191,6 +255,8 @@ final class IOSPhonePairingStore {
     // Even a Keychain error leaves this process revoked. Report failure rather
     // than claiming that a persistent item was deleted successfully.
     try keychain.erase()
+    try? lockdownKeychain.erase()
+    sessionLockdownRecord = nil
   }
 
   func clearSession() {

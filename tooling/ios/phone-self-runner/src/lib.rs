@@ -3,6 +3,7 @@
 //! The pinned idevice library owns RPPairing/DTX; this crate owns one native lifetime.
 mod ffi;
 mod pairing;
+mod direct;
 mod ddi;
 mod core_device;
 mod media;
@@ -58,6 +59,8 @@ struct ConfigWire {
     pairing_base64: Option<pairing::SecretString>,
     host: String,
     port: u16,
+    #[serde(default)]
+    mode: Option<String>,
     runner_bundle_id: String,
     target_bundle_id: String,
     public_key_base64: String,
@@ -75,6 +78,8 @@ struct ByteConfigWire {
     run_id: String,
     host: String,
     port: u16,
+    #[serde(default)]
+    mode: Option<String>,
     runner_bundle_id: String,
     target_bundle_id: String,
     public_key_base64: String,
@@ -85,7 +90,7 @@ struct ByteConfigWire {
 impl From<ByteConfigWire> for ConfigWire {
     fn from(value: ByteConfigWire) -> Self {
         Self { run_id: value.run_id, pairing_file: None, pairing_base64: None,
-            host: value.host, port: value.port, runner_bundle_id: value.runner_bundle_id,
+            host: value.host, port: value.port, mode: value.mode, runner_bundle_id: value.runner_bundle_id,
             target_bundle_id: value.target_bundle_id, public_key_base64: value.public_key_base64,
             ddi_cache: value.ddi_cache, allow_ddi_mount: value.allow_ddi_mount }
     }
@@ -96,6 +101,7 @@ struct Config {
     pairing: Option<pairing::PairingInput>,
     host: String,
     port: u16,
+    direct: bool,
     runner_bundle_id: String,
     target_bundle_id: String,
     public_key_base64: String,
@@ -114,7 +120,7 @@ impl Config {
 
     fn parse_bytes(bytes: &[u8], pairing: &[u8]) -> Option<Self> {
         if bytes.is_empty() || bytes.len() > MAX_CONFIG
-            || pairing.is_empty() || pairing.len() > pairing::MAX_PAIRING {
+            || pairing.is_empty() || pairing.len() > pairing::MAX_LOCKDOWN_PAIRING {
             return None;
         }
         let value: ByteConfigWire = serde_json::from_slice(bytes).ok()?;
@@ -123,7 +129,19 @@ impl Config {
 
     fn from_wire(value: ConfigWire, pairing_bytes: Option<&[u8]>) -> Option<Self> {
         let host: IpAddr = value.host.parse().ok()?;
-        let self_route = host.is_loopback() || value.host == "10.7.0.1";
+        let direct = match value.mode.as_deref() {
+            None | Some("loopback") => false,
+            Some("direct") => true,
+            _ => return None,
+        };
+        // Direct: host is this phone's own Wi-Fi/hotspot IPv4 (Swift picks
+        // it from local interfaces), port is lockdownd's 62078.
+        let self_route = if direct {
+            matches!(host, IpAddr::V4(v4) if v4.is_private() || v4.is_link_local())
+                && value.port == 62078
+        } else {
+            host.is_loopback() || value.host == "10.7.0.1"
+        };
         let bundle = |value: &str| {
             !value.is_empty()
                 && value.len() <= 255
@@ -148,11 +166,14 @@ impl Config {
         Some(Self {
             run_id: value.run_id,
             pairing: Some(match pairing_bytes {
+                Some(bytes) if direct => pairing::PairingInput::from_bytes_direct(bytes)?,
                 Some(bytes) => pairing::PairingInput::from_bytes(bytes)?,
+                None if direct => return None,
                 None => pairing::PairingInput::parse(value.pairing_base64, value.pairing_file)?,
             }),
             host: value.host,
             port: value.port,
+            direct,
             runner_bundle_id: value.runner_bundle_id,
             target_bundle_id: value.target_bundle_id,
             public_key_base64: value.public_key_base64,
@@ -357,23 +378,35 @@ pub extern "C" fn dsh_phone_xctest_stop(handle: u64) {
     }
 }
 
+enum TunnelKeepalive {
+    RemotePairing(RemotePairingClient<RpPairingSocket<TcpStream>>),
+    Direct(direct::DirectKeepalive),
+}
 struct Tunnel {
     adapter: AdapterHandle,
     handshake: RsdHandshake,
     rsd_port: u16,
-    _pairing: RemotePairingClient<RpPairingSocket<TcpStream>>,
+    _pairing: TunnelKeepalive,
 }
 
 async fn connect_tunnel(
-    input: pairing::PairingInput, host: &str, port: u16,
+    input: pairing::PairingInput, host: &str, port: u16, direct: bool,
 ) -> Result<Tunnel, Failure> {
-    connect_tunnel_reporting(input, host, port, |_| {}).await
+    connect_tunnel_reporting(input, host, port, direct, |_| {}).await
 }
 
 async fn connect_tunnel_reporting(
-    input: pairing::PairingInput, host: &str, port: u16,
+    input: pairing::PairingInput, host: &str, port: u16, direct: bool,
     report: impl Fn(&'static str),
 ) -> Result<Tunnel, Failure> {
+    if direct {
+        let bytes = input.direct_bytes().ok_or(PAIRING)?.to_vec();
+        let (adapter, handshake, rsd_port, keepalive) =
+            direct::connect_direct(&bytes, host, &report).await?;
+        report("pairingVerified");
+        return Ok(Tunnel { adapter, handshake, rsd_port,
+            _pairing: TunnelKeepalive::Direct(keepalive) });
+    }
     let mut pairing = input.load().await?;
     let address = SocketAddr::new(host.parse().map_err(|_| TUNNEL)?, port);
     let stream = TcpStream::connect(address).await.map_err(|_| TUNNEL)?;
@@ -408,7 +441,7 @@ async fn connect_tunnel_reporting(
         adapter,
         handshake,
         rsd_port,
-        _pairing: rpc,
+        _pairing: TunnelKeepalive::RemotePairing(rpc),
     })
 }
 
@@ -529,7 +562,7 @@ async fn run_session(
     let mut tunnel = tokio::select! {
         biased;
         _ = cancelled(&mut receiver) => return Ok(()),
-        result = tokio::time::timeout(Duration::from_secs(90), connect_tunnel(pairing, &config.host, config.port)) => result.map_err(|_| TUNNEL)??,
+        result = tokio::time::timeout(Duration::from_secs(90), connect_tunnel(pairing, &config.host, config.port, config.direct)) => result.map_err(|_| TUNNEL)??,
     };
     let ddi_submitted = AtomicBool::new(false);
     let preparation = ddi::ensure(&mut tunnel, config.ddi_cache.as_ref(),
