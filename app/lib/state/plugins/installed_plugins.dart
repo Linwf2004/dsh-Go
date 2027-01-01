@@ -136,6 +136,11 @@ class PendingPluginRemoval {
 class InstalledPluginsController extends AsyncNotifier<List<PluginBundle>?> {
   DshClient? _client;
   int _loadSeq = 0;
+  // autodisable5: entry kicks, HostReady and plugin-manager events used to
+  // each fire their own listBundles; coalesce in-flight reads and let page
+  // entry skip a read that just happened.
+  Future<void>? _refreshInFlight;
+  DateTime? _lastLoadedAt;
   Future<List<PluginBundle>>? _buildRead;
   List<PluginBundle> _latest = const [];
   final _removals = <String, PendingPluginRemoval>{};
@@ -358,6 +363,7 @@ class InstalledPluginsController extends AsyncNotifier<List<PluginBundle>?> {
     cache.stamp(bundles, identity, host.client);
     cache.put(readListKey(identity, ReadListKind.plugins), bundles, () => CachedPlugins(bundles));
     _latest = bundles;
+    _lastLoadedAt = DateTime.now();
     _counted(bundles);
     return _visible(bundles);
   }
@@ -367,8 +373,27 @@ class InstalledPluginsController extends AsyncNotifier<List<PluginBundle>?> {
       .read(usageStatsProvider.notifier)
       .plugins(bundles.where((b) => bundleGroup(b) == BundleGroup.installed && b.installed).length);
 
+  /// autodisable5: page-entry re-read, skipped when the list was just read
+  /// (manual pull-to-refresh still calls [refresh] directly).
+  Future<void> refreshIfStale([Duration maxAge = const Duration(seconds: 15)]) async {
+    final at = _lastLoadedAt;
+    if (at != null && DateTime.now().difference(at) < maxAge) return;
+    await refresh();
+  }
+
   /// Re-reads the list; keeps the old one (and rethrows) on failure.
-  Future<void> refresh() async {
+  /// autodisable5: concurrent callers share one in-flight read.
+  Future<void> refresh() {
+    final inFlight = _refreshInFlight;
+    if (inFlight != null) return inFlight;
+    final future = _refreshOnce();
+    _refreshInFlight = future;
+    return future.whenComplete(() {
+      if (identical(_refreshInFlight, future)) _refreshInFlight = null;
+    });
+  }
+
+  Future<void> _refreshOnce() async {
     final r = ref;
     final client = _client;
     if (client == null) return;
@@ -396,6 +421,7 @@ class InstalledPluginsController extends AsyncNotifier<List<PluginBundle>?> {
           }
         }
         state = AsyncData(_visible(bundles));
+        _lastLoadedAt = DateTime.now();
         cache.finishRefresh(ReadListKind.plugins, activity);
         _counted(bundles);
       }

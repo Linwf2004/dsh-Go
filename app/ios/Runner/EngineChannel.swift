@@ -592,6 +592,10 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
   // previousPhase==starting && !reachedRunning, so it never fired there.
   private var runBeganAt: Date?
   private var runningSince: Date?
+  // autodisable5: cold-start segment timings, logged once when running.
+  private var startupSegments: [(String, TimeInterval)] = []
+  private var startupBeganAt: Date?
+  private var startupLogged = false
   private var unstableCycles = 0
   private static let unstableWindowSeconds: TimeInterval = 90
   private static let watchdogSeconds: TimeInterval = 120
@@ -1239,6 +1243,17 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
   }
 
   private func begin(_ environment: [String: String], visualReplies: Bool) throws {
+    // autodisable5: segment clock for the cold-start log line.
+    let beginT0 = Date()
+    startupBeganAt = beginT0
+    var mark = beginT0
+    startupSegments = []
+    startupLogged = false
+    func segment(_ name: String) {
+      let now = Date()
+      startupSegments.append((name, now.timeIntervalSince(mark)))
+      mark = now
+    }
     var pendingGuestTemporary: GuestStartupTemporary?
     pending = "start"
     lastError = nil
@@ -1249,8 +1264,15 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
       emitStatus()
     }
     do {
-      installed = resetting ? nil : try installer.installed()
+      // autodisable5: installed() re-decodes the full file manifest on every
+      // start; when this process already verified it current and no install
+      // journal/reset appeared since (both cheap file checks), reuse it.
+      // Install/reset paths update `installed` themselves.
+      if resetting || installer.interrupted || !current {
+        installed = resetting ? nil : try installer.installed()
+      }
       guard current else { throw EngineFailure("ios_install_required", "运行时尚未完整安装到当前版本，请先安装。") }
+      segment("manifest")
       for directory in [dshHome, agentsHome, outputs, cache] {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
       }
@@ -1259,7 +1281,9 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
       if !migrated.isEmpty {
         _ = appendLog("[dsh-app] migrated deprecated DSH 0.3 config key(s): " + migrated.joined(separator: ", "), stream: "system")
       }
+      segment("prepare")
       if native == nil { native = try NativeEngine() }
+      segment("nativeLoad")
       for (key, value) in environment where key.uppercased().range(of: "KEY|TOKEN|SECRET|PASSWORD", options: .regularExpression) != nil {
         rememberSecret(value)
       }
@@ -1269,7 +1293,9 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
       runningSince = nil
       runtimeGeneration += 1
       lastStart = (environment, visualReplies)
-      if (try? preparePhone()) == nil {
+      let phonePrepared = (try? preparePhone()) != nil
+      segment("phone")
+      if !phonePrepared {
         try Data("[]".utf8).write(to: dshHome.appendingPathComponent("ios-host.patch.json"), options: .atomic)
       }
       NSTimeZone.resetSystemTimeZone()
@@ -1300,6 +1326,7 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
       linuxSnapshot["addon"] = (native?.frameworks ?? "") + "/DshGuestBridge.framework/DshGuestBridge"
       linuxSnapshot["protectedPaths"] = protectedPaths
       try native?.configureGuest(linuxSnapshot)
+      segment("guest")
       native?.updateLifecycle(foreground: lifecycle.foreground, continued: lifecycle.continued)
       // autodisable3: clear stale atomic-write locks before the engine
       // starts. begin() only runs with the engine down (start() returns or
@@ -1315,9 +1342,11 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
           _ = appendLog("[dsh-app] 清理陈旧锁 \(lock)（autodisable3）", stream: "system")
         }
       }
+      segment("locks")
       try native?.begin(
         runtime: installer.root.path, guest: guestRoot.path, home: dshHome.path, cache: cache.path,
         linuxDirectory: linuxDirectory.path, workspace: workspace.path, env: launchEnvironment)
+      segment("nativeBegin")
       // Native begin accepted an asynchronous start, not a successfully loaded
       // JS owner. Keep a fallback ticket until this generation has fully joined.
       if guestStartupTemporary != nil {
@@ -1580,6 +1609,16 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
       lastToken = token
       lastExitCode = exitCode
       lastErrorCode = errorCode
+      // autodisable5: one cold-start timing line per run, segments measured
+      // in begin() plus nativeBegin->running (Node boot + plugin load).
+      if phase == "running", !startupLogged {
+        startupLogged = true
+        let total = startupBeganAt.map { Date().timeIntervalSince($0) } ?? -1
+        let parts = startupSegments.map { "\($0.0)=\(Int($0.1 * 1000))ms" }.joined(separator: " ")
+        _ = appendLog(
+          "[dsh-app] autodisable5 startup total=\(Int(total * 1000))ms \(parts)",
+          stream: "system")
+      }
       // autodisable1: a start that never reached running, with a third-party
       // plugin to blame, disables that plugin for good and retries in place.
       // Bounded per manual start; heap-limit exits (70) are not plugin blame.
@@ -1738,6 +1777,8 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
 
         """
     }
+    // autodisable5: same content every start; skip the atomic rewrite.
+    if (try? String(contentsOf: file, encoding: .utf8)) == text { return }
     try Data(text.utf8).write(to: file, options: .atomic)
   }
 
@@ -1807,24 +1848,48 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
 
   /// The phone tools' backend for this run, on the main thread where it does its work. A
   /// failure leaves the engine without phone tools rather than without an engine.
+  /// autodisable5: same relative paths and file sizes as the bundled tree.
+  /// Bundle content is immutable per install, so an identical tree needs no
+  /// delete+recopy on every engine start.
+  private func sameTree(_ source: URL, _ target: URL) -> Bool {
+    func listing(_ root: URL) -> [String: Int]? {
+      guard let walker = FileManager.default.enumerator(
+        at: root, includingPropertiesForKeys: [.fileSizeKey, .isDirectoryKey]) else { return nil }
+      var result: [String: Int] = [:]
+      for case let url as URL in walker {
+        let values = try? url.resourceValues(forKeys: [.fileSizeKey, .isDirectoryKey])
+        let relative = String(url.path.dropFirst(root.path.count))
+        result[relative] = values?.isDirectory == true ? -1 : (values?.fileSize ?? -2)
+      }
+      return result
+    }
+    guard let a = listing(source), let b = listing(target) else { return false }
+    return a == b
+  }
+
+  private func refreshBundledTree(_ name: String, to target: URL) throws {
+    guard let source = Bundle.main.url(forResource: name, withExtension: nil, subdirectory: "dsh-runtime") else {
+      try? FileManager.default.removeItem(at: target)
+      return
+    }
+    if sameTree(source, target) { return }
+    try? FileManager.default.removeItem(at: target)
+    try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try FileManager.default.copyItem(at: source, to: target)
+  }
+
   private func preparePhone() throws {
     var entries: [[String: Any]] = []
-    if let library = native?.library, let source = Bundle.main.url(forResource: "phone", withExtension: nil, subdirectory: "dsh-runtime") {
+    if let library = native?.library,
+      Bundle.main.url(forResource: "phone", withExtension: nil, subdirectory: "dsh-runtime") != nil
+    {
       let target = installer.root.appendingPathComponent("runtime/ios/phone", isDirectory: true)
-      try? FileManager.default.removeItem(at: target)
-      try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-      try FileManager.default.copyItem(at: source, to: target)
+      try refreshBundledTree("phone", to: target)
       // Beside it, where the plugin looks. A build without the browser tools simply has none.
       let browserTarget = installer.root.appendingPathComponent("runtime/ios/browser", isDirectory: true)
-      try? FileManager.default.removeItem(at: browserTarget)
-      if let browser = Bundle.main.url(forResource: "browser", withExtension: nil, subdirectory: "dsh-runtime") {
-        try FileManager.default.copyItem(at: browser, to: browserTarget)
-      }
+      try refreshBundledTree("browser", to: browserTarget)
       let systemTarget = installer.root.appendingPathComponent("runtime/ios/system", isDirectory: true)
-      try? FileManager.default.removeItem(at: systemTarget)
-      if let system = Bundle.main.url(forResource: "system", withExtension: nil, subdirectory: "dsh-runtime") {
-        try FileManager.default.copyItem(at: system, to: systemTarget)
-      }
+      try refreshBundledTree("system", to: systemTarget)
       let cache = self.cache
       let prepared: (directory: URL, runId: String)? = DispatchQueue.main.sync {
         MainActor.assumeIsolated {

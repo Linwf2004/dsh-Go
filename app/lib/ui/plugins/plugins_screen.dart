@@ -65,13 +65,17 @@ class _PluginsScreenState extends ConsumerState<PluginsScreen> {
     }
     // A list read earlier (the chat page keeps it) may miss what was added
     // since, in the terminal or by the agent: read it again, quietly.
-    if (ref.read(installedPluginsProvider).hasValue) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted) return;
+    // autodisable5: re-read native engine status on entry (a missed status
+    // event used to leave this page saying the engine was not started), and
+    // only re-read the installed list when it is not already fresh.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      unawaited(ref.read(localRuntimeProvider.notifier).refreshStatus());
+      if (ref.read(installedPluginsProvider).hasValue) {
         rereadNativeContributions(ref);
-        unawaited(ref.read(installedPluginsProvider.notifier).refresh().catchError((Object _) {}));
-      });
-    }
+        unawaited(ref.read(installedPluginsProvider.notifier).refreshIfStale().catchError((Object _) {}));
+      }
+    });
   }
 
   Future<void> _selectTab(PluginsTab tab) async {
@@ -87,8 +91,10 @@ class _PluginsScreenState extends ConsumerState<PluginsScreen> {
     setState(() => _refreshing = true);
     try {
       if (_tab == PluginsTab.installed) {
-        // Installed entries use the official catalog for update and withdrawal notices.
-        ref.invalidate(officialMarketProvider);
+        // autodisable5: update/withdrawal badges read the official catalog's
+        // 6h on-phone cache; invalidating it here forced a network refetch on
+        // every list refresh and blanked the badges until it landed. The
+        // market tab's own refresh still re-asks the server.
         rereadNativeContributions(ref);
         await ref.read(installedPluginsProvider.notifier).refresh();
       } else {
@@ -203,6 +209,14 @@ class _PluginsScreenState extends ConsumerState<PluginsScreen> {
     final host = ref.watch(pluginHostProvider);
     // Engine plugins changed (contributions say so): the list follows.
     ref.listen(nativePluginsSyncProvider, (_, _) {});
+    // autodisable5: starting -> running while this page is open: switch to
+    // the online list with a fresh read instead of staying on the offline
+    // "engine not started" view until the page is re-entered.
+    ref.listen(localRuntimeProvider.select((s) => s.status.phase), (previous, next) {
+      if (next == RuntimePhase.running && previous != RuntimePhase.running) {
+        unawaited(ref.read(installedPluginsProvider.notifier).refresh().catchError((Object _) {}));
+      }
+    });
     final scroll = ScrollConfiguration.of(context);
     // Pull down to read again, however short the list.
     return ScrollConfiguration(

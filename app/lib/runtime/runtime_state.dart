@@ -119,6 +119,12 @@ class RuntimeResetPending extends RuntimeResetFailure {
 class LocalRuntimeController extends Notifier<LocalRuntimeState> {
   StreamSubscription<RuntimeEvent>? _sub;
   var _statusRevision = 0;
+  // autodisable5: status events are fire-and-forget; one missed while the
+  // sink was detached left pages (e.g. installed plugins) showing the engine
+  // as not started long after it was running. Poll while a phase is in
+  // flight, and let pages re-read on entry via refreshStatus().
+  Timer? _phasePoll;
+  var _refreshInFlight = false;
 
   /// Said once per launch of the app: the engine repeats these at every start.
   final _relocationSaid = <RelocationIssue>{};
@@ -130,12 +136,39 @@ class LocalRuntimeController extends Notifier<LocalRuntimeState> {
     // Keep collecting before the log screen opens, without watching its updates.
     ref.read(localRuntimeLogsProvider);
     _sub = _bridge.events.listen(_onEvent, onError: (_) {});
-    ref.onDispose(() => _sub?.cancel());
+    ref.onDispose(() {
+      _sub?.cancel();
+      _phasePoll?.cancel();
+    });
     unawaited(_refresh());
     return const LocalRuntimeState();
   }
 
+  /// autodisable5: re-read the native status now (page entry, foreground).
+  Future<void> refreshStatus() => _refresh();
+
+  void _syncPhasePoll() {
+    final busy = state.status.phase.isBusy;
+    if (busy && _phasePoll == null) {
+      _phasePoll = Timer.periodic(const Duration(seconds: 1), (_) => unawaited(_refresh()));
+    } else if (!busy) {
+      _phasePoll?.cancel();
+      _phasePoll = null;
+    }
+  }
+
   Future<void> _refresh() async {
+    if (_refreshInFlight) return;
+    _refreshInFlight = true;
+    try {
+      await _refreshOnce();
+    } finally {
+      _refreshInFlight = false;
+      _syncPhasePoll();
+    }
+  }
+
+  Future<void> _refreshOnce() async {
     final r = ref;
     // A later query or status event retires this in-flight snapshot.
     final revision = ++_statusRevision;
@@ -158,6 +191,7 @@ class LocalRuntimeController extends Notifier<LocalRuntimeState> {
         }
         _statusRevision++;
         state = state.copyWith(status: status, loaded: true, clearProgress: status.phase != RuntimePhase.installing);
+        _syncPhasePoll();
       case RuntimeProgressEvent():
         state = state.copyWith(progress: event);
       case RuntimeLogsEvent(:final entries):
