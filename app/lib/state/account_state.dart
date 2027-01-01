@@ -317,6 +317,10 @@ class _Run {
   SignInPhase? phase;
   String? openedUrl;
   Timer? deadline;
+
+  /// autodisable5: fallback poll while preparing (see _start).
+  Timer? poll;
+  bool polling = false;
 }
 
 class AccountController extends Notifier<AccountState> {
@@ -724,9 +728,35 @@ class AccountController extends Notifier<AccountState> {
     }
     final generation = _apiGeneration;
     if (!_scopeCurrent(api, generation)) return;
+    // autodisable5: 「正在准备登录」stuck — startSignIn had no timeout (the
+    // carrier allows 120 s while the Host initializes, possibly on the
+    // network), and once it returned `initializing` the only thing that
+    // could advance to waiting-browser/authorizeUrl was the watch stream;
+    // a silently stalled stream left the spinner up until the attempt
+    // deadline. Poll getState as a fallback from here until the browser
+    // stage (or settle), and bound startSignIn itself: on timeout the
+    // attempt may still exist Host-side, so follow it via getState instead
+    // of failing outright.
+    run.poll = Timer.periodic(const Duration(seconds: 2), (_) => unawaited(_pollPreparing(run)));
     final AccountView view;
     try {
-      view = await api.startSignIn();
+      view = await api.startSignIn().timeout(const Duration(seconds: 30));
+    } on TimeoutException {
+      if (!identical(_run, run) || run.cancelled) return;
+      try {
+        final latest = await api.getState().timeout(const Duration(seconds: 10));
+        if (identical(_run, run) && _scopeCurrent(api, generation) && latest.attempt?.phase.isActive == true) {
+          run.preparing = false;
+          run.attemptId ??= latest.attempt!.id;
+          _armDeadline(run, latest.attempt!.expiresAt);
+          _onView(latest, api, generation);
+          return; // the poll above keeps following it
+        }
+      } catch (_) {}
+      if (_scopeCurrent(api, generation)) {
+        _fail(run, const SignInFailure(SignInFailureKind.engine));
+      }
+      return;
     } catch (error) {
       if (_scopeCurrent(api, generation)) _fail(run, _classify(error));
       return;
@@ -759,6 +789,29 @@ class AccountController extends Notifier<AccountState> {
         _settle(run, SignInResult.cancelled);
       }
     } catch (_) {}
+  }
+
+  /// autodisable5: fallback for a stalled watch stream while preparing.
+  Future<void> _pollPreparing(_Run run) async {
+    if (run.polling || !ref.mounted || !identical(_run, run) || run.cancelled) return;
+    if (state.stage != SignInStage.preparing) {
+      run.poll?.cancel();
+      run.poll = null;
+      return;
+    }
+    final api = _api;
+    if (api == null) return;
+    final generation = _apiGeneration;
+    if (!_scopeCurrent(api, generation)) return;
+    run.polling = true;
+    try {
+      final view = await api.getState().timeout(const Duration(seconds: 10));
+      if (identical(_run, run) && !run.cancelled) _onView(view, api, generation);
+    } catch (_) {
+      // The watch stream / deadline still own failure reporting.
+    } finally {
+      run.polling = false;
+    }
   }
 
   void _onView(AccountView view, AccountApi api, int generation) {
@@ -800,11 +853,14 @@ class AccountController extends Notifier<AccountState> {
     }
 
     if (attempt != null && attempt.phase.isActive) {
+      // autodisable5: an authorizeUrl already present means the page can
+      // open even if the Host has not flipped the phase yet.
       final stage = switch (attempt.phase) {
-        SignInPhase.initializing => SignInStage.preparing,
-        SignInPhase.waitingBrowser => SignInStage.waitingBrowser,
+        SignInPhase.initializing when attempt.authorizeUrl == null => SignInStage.preparing,
+        SignInPhase.initializing || SignInPhase.waitingBrowser => SignInStage.waitingBrowser,
         _ => SignInStage.finishing,
       };
+      if (own) _armDeadline(run, attempt.expiresAt);
       final waiting = stage == SignInStage.waitingBrowser;
       _set(
         next.copyWith(
@@ -932,6 +988,7 @@ class AccountController extends Notifier<AccountState> {
   }
 
   void _finish(_Run run, SignInResult result) {
+    run.poll?.cancel();
     run.deadline?.cancel();
     _returnTimer?.cancel();
     if (identical(_run, run)) _run = null;
@@ -967,6 +1024,7 @@ class AccountController extends Notifier<AccountState> {
     final run = _run;
     _run = null;
     if (run != null) {
+      run.poll?.cancel();
       run.deadline?.cancel();
       if (!run.completer.isCompleted) run.completer.complete(SignInResult.cancelled);
     }

@@ -347,14 +347,34 @@ class _RootGateState extends ConsumerState<RootGate> {
 
   void _maybeAutoStart() {
     if (_autoStartDone) return;
-    _autoStartDone = true;
     final settings = ref.read(settingsProvider);
-    if (!settings.autoStartLocal) return;
+    if (!settings.loaded) return; // retry once settings land
+    if (!settings.autoStartLocal) {
+      _autoStartDone = true; // respect the user's switch: never force-start
+      return;
+    }
     final status = ref.read(localRuntimeProvider).status;
-    // After repeated crashes with automatic safe mode off, the failure card
-    // waits for the user instead of starting again.
-    if (EngineControl.startsAtLaunch(status)) {
-      unawaited(ref.read(localRuntimeProvider.notifier).start());
+    // autodisable5: only burn the one shot on a terminal decision. The old
+    // code marked done before checking, and only ever ran on the home
+    // branch — landing on an onboarding step (e.g. the DeepSeek sign-in /
+    // apiKey page, which is exactly where a user without a key lands) or
+    // catching a transient phase meant the engine never loaded until the
+    // user switched to the chat interface.
+    switch (status.phase) {
+      case RuntimePhase.running || RuntimePhase.starting:
+        _autoStartDone = true;
+      case RuntimePhase.installed || RuntimePhase.error:
+        // After repeated crashes with automatic safe mode off, the failure
+        // card waits for the user instead of starting again
+        // (startsAtLaunch/shouldAutoStart keep that guard).
+        _autoStartDone = true;
+        if (EngineControl.startsAtLaunch(status)) {
+          unawaited(ref.read(localRuntimeProvider.notifier).start());
+        }
+      case RuntimePhase.notInstalled || RuntimePhase.installing || RuntimePhase.stopping:
+        // Not decidable yet (runtime still arriving / engine on its way
+        // down): the phase listener in build retries.
+        return;
     }
   }
 
@@ -444,6 +464,19 @@ class _RootGateState extends ConsumerState<RootGate> {
       }
     }
 
+    // autodisable5: auto-start is an app-launch decision, not a chat-page
+    // one — schedule it whatever main page the launch lands on (home,
+    // account/sign-in, plugins, settings, onboarding), and retry when the
+    // runtime phase changes out of a transient state.
+    if (!isDesktop && !_autoStartDone) {
+      ref.listen(localRuntimeProvider.select((s) => s.status.phase), (_, _) {
+        if (mounted) _maybeAutoStart();
+      });
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _maybeAutoStart();
+      });
+    }
+
     final Widget child;
     final loaded = settingsLoaded && runtimeLoaded && prefsLoaded;
     final RuntimeStatus? runtimeStatus = !isDesktop && !_decided && loaded
@@ -504,11 +537,6 @@ class _RootGateState extends ConsumerState<RootGate> {
           onKeyDone: _afterKey,
         );
       } else {
-        if (!isDesktop && !_autoStartDone) {
-          WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (mounted) _maybeAutoStart();
-          });
-        }
         // The native shell or the web page, by 界面 (ui_mode_state.dart); an
         // install from before usage statistics is told about them there, once.
         child = UsageUpgradeNotice(child: widget.home ?? const ModeHome());
