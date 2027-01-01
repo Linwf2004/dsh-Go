@@ -38,6 +38,17 @@ const SIGN_IN_HOSTS = { claude: ['claude.com', 'claude.ai', 'platform.claude.com
 const outputTail = output => output.split(/\r?\n/).map(cleanAgentDiagnostic)
   .filter(line => line.trim()).slice(-20);
 
+// autodisable9: on iOS child_process.spawn throws ERR_OHOS_NO_SPAWN
+// synchronously. Codex/Claude/agy are native binaries with no iOS build, so
+// they can be installed and detected but never run on this iPhone; say that
+// plainly instead of leaking the raw spawn error or crashing the check.
+const NO_SPAWN = 'ERR_OHOS_NO_SPAWN';
+const noSpawnMessage = label => `${label} cannot run on this iPhone: its native binary has no iOS build and OS child processes are unavailable on iOS. Connect a computer host to use it.`;
+function trySpawn(...args) {
+  try { return { child: spawn(...args) }; }
+  catch (error) { return { error }; }
+}
+
 // npm's CLI wrapper and its native child share a group, including inherited pipes.
 function stopOnAbort(child, signal, timeoutMs) {
   let killTimer, closed = false, stopped = false, finish;
@@ -223,7 +234,9 @@ async function checkStatus(backend, [file, ...args], signal, job, env) {
   const argv = backend === 'codex' ? ['login', 'status'] : backend === 'claude' ? ['auth', 'status'] : ['login', '--status'];
   const spawnEnv = injectNodeDir(effectiveEnv);
   return new Promise(resolve => {
-    const child = spawn(file, [...args, ...argv], { detached: GROUPED, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, env: spawnEnv });
+    const spawned = trySpawn(file, [...args, ...argv], { detached: GROUPED, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, env: spawnEnv });
+    if (!spawned.child) { resolve('unknown'); return; }
+    const child = spawned.child;
     const stopping = stopOnAbort(child, signal, 10_000);
     if (job) { job.child = child; job.stop = stopping.stop; }
     let stdout = '', stderr = '', failed = false;
@@ -458,7 +471,9 @@ export class AgentLogin {
   }
 
   #logout(job, [file, ...args]) {
-    const child = spawn(file, [...args, 'logout'], { detached: GROUPED, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, env: injectNodeDir(job.env ?? process.env) });
+    const spawned = trySpawn(file, [...args, 'logout'], { detached: GROUPED, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, env: injectNodeDir(job.env ?? process.env) });
+    if (!spawned.child) return Promise.resolve({ code: null, tail: [noSpawnMessage('Codex')] });
+    const child = spawned.child;
     job.child = child;
     const stopping = stopOnAbort(child, this.#stop.signal, 10_000);
     job.stop = stopping.stop;
@@ -478,7 +493,16 @@ export class AgentLogin {
 
   #start(job, [file, ...args]) {
     const flow = FLOWS[job.backend];
-    const child = spawn(file, [...args, ...flow.args], { detached: GROUPED, stdio: [flow.stdin, 'pipe', 'pipe'], windowsHide: true, env: injectNodeDir(job.env ?? process.env) });
+    const spawned = trySpawn(file, [...args, ...flow.args], { detached: GROUPED, stdio: [flow.stdin, 'pipe', 'pipe'], windowsHide: true, env: injectNodeDir(job.env ?? process.env) });
+    if (!spawned.child) {
+      job.state = 'failed';
+      job.error = 'auth-command-failed';
+      job.tail = [spawned.error?.code === NO_SPAWN ? noSpawnMessage(job.backend === 'codex' ? 'Codex' : job.backend === 'claude' ? 'Claude Code' : 'agy') : cleanAgentDiagnostic(spawned.error?.message ?? 'spawn failed')];
+      job.prompted = Promise.resolve();
+      job.done = Promise.resolve();
+      return;
+    }
+    const child = spawned.child;
     job.child = child;
     const stopping = stopOnAbort(child, this.#stop.signal, LOGIN_TIMEOUT_MS);
     job.stop = stopping.stop;
@@ -623,8 +647,17 @@ export class AgentLogin {
   #piStart(entry, provider, type) {
     const job = { id: randomUUID(), backend: 'acp:pi', provider, state: 'waiting', secrets: [] };
     this.#jobs.set('acp:pi', job);
-    const child = spawn(process.execPath, [PI_HELPER, entry, 'login', provider, type],
+    const spawned = trySpawn(process.execPath, [PI_HELPER, entry, 'login', provider, type],
       { detached: GROUPED, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    if (!spawned.child) {
+      job.state = 'failed';
+      job.error = spawned.error?.code === NO_SPAWN
+        ? 'pi sign-in cannot run on this iPhone yet: it needs a helper process and OS child processes are unavailable on iOS.'
+        : cleanAgentDiagnostic(spawned.error?.message ?? 'spawn failed');
+      job.done = Promise.resolve();
+      return job;
+    }
+    const child = spawned.child;
     job.child = child;
     const stopping = stopOnAbort(child, this.#stop.signal, LOGIN_TIMEOUT_MS);
     job.stop = stopping.stop;
@@ -667,8 +700,10 @@ export class AgentLogin {
   /** The helper's last line for a one-shot command. */
   #piRun(entry, args) {
     const run = new Promise(resolve => {
-      const child = spawn(process.execPath, [PI_HELPER, entry, ...args],
+      const spawned = trySpawn(process.execPath, [PI_HELPER, entry, ...args],
         { detached: GROUPED, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+      if (!spawned.child) { resolve({}); return; }
+      const child = spawned.child;
       const stopping = stopOnAbort(child, this.#stop.signal, PI_LIST_TIMEOUT_MS);
       let last = {};
       readLines(child.stdout, line => { last = line; });

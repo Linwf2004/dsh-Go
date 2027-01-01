@@ -1,6 +1,7 @@
 // Package-manager processes shared by local SDK and global CLI installation.
 import { execFile, spawn } from 'node:child_process';
-import { accessSync, chmodSync, constants, existsSync, mkdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { accessSync, chmodSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import { gunzipSync } from 'node:zlib';
@@ -198,8 +199,14 @@ function extractTarGz(buffer, destination) {
     const body = tar.subarray(offset + 512, offset + 512 + size);
     offset += 512 + Math.ceil(size / 512) * 512;
     if (type === 'L') { longName = body.toString('utf8').replace(/\0.*$/s, ''); continue; }
-    if (type === 'x' || type === 'g') continue;
-    name = name.replace(/^\.\//, '').replace(/^package\//, '');
+    if (type === 'x') { // pax extended header: "<len> path=<name>\n" records
+      const pax = body.toString('utf8').match(/(?:^|\n)\d+ path=([^\n]+)/);
+      if (pax) longName = pax[1];
+      continue;
+    }
+    if (type === 'g') continue;
+    // npm tarballs have one root dir, usually package/ (DefinitelyTyped uses the package name).
+    name = name.replace(/^\.\//, '').replace(/^[^/]+\//, '');
     if (!name || name.endsWith('/')) continue;
     const target = resolve(destination, name);
     if (target !== destination && !target.startsWith(destination + sep)) continue;
@@ -244,8 +251,199 @@ async function bootstrapNpm({ signal, onProgress }) {
   throw lastError ?? new Error('npm bootstrap failed');
 }
 
+// autodisable9: on iOS the guest preload replaces child_process with a thrower
+// (ERR_OHOS_NO_SPAWN), so the autodisable8 npm bootstrap downloaded fine and
+// then died spawning npm-cli.js. Install without any OS child process instead:
+// resolve the dependency tree from registry metadata, download tarballs
+// (mirror fallback), verify integrity, extract with the tar reader above, and
+// link bins. No lifecycle scripts run; packages whose optional platform
+// binaries have no build for this host are skipped, not downloaded.
+const parseVersion = text => {
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/.exec(String(text).trim());
+  return match ? { parts: match.slice(1, 4).map(Number), pre: match[4] } : undefined;
+};
+const compareVersion = (a, b) => {
+  for (let i = 0; i < 3; i += 1) if (a.parts[i] !== b.parts[i]) return a.parts[i] - b.parts[i];
+  if (!a.pre && !b.pre) return 0;
+  if (!a.pre) return 1;
+  if (!b.pre) return -1;
+  return a.pre < b.pre ? -1 : a.pre > b.pre ? 1 : 0;
+};
+function satisfies(version, range) {
+  const parsed = parseVersion(version);
+  if (!parsed) return false;
+  return String(range).split('||').some(alternative => alternative.trim().split(/\s+/).filter(Boolean).every(token => {
+    if (token === '*' || token === 'x' || token === 'latest') return true;
+    const match = /^(\^|~|>=|<=|>|<|=)?v?(\d+|[xX*])(?:\.(\d+|[xX*]))?(?:\.(\d+|[xX*]))?(?:-([0-9A-Za-z.-]+))?$/.exec(token);
+    if (!match) return false;
+    const [, op = '=', major, minor, patch, pre] = match;
+    if (major === 'x' || major === 'X' || major === '*') return true;
+    const wild = value => value === undefined || value === 'x' || value === 'X' || value === '*';
+    const base = { parts: [Number(major), wild(minor) ? 0 : Number(minor), wild(patch) ? 0 : Number(patch)], pre };
+    const cmp = compareVersion(parsed, base);
+    if (op === '^') return cmp >= 0 && parsed.parts[0] === base.parts[0]
+      && (base.parts[0] !== 0 || parsed.parts[1] === base.parts[1]);
+    if (op === '~') return cmp >= 0 && parsed.parts[0] === base.parts[0] && parsed.parts[1] === base.parts[1];
+    if (op === '>=') return cmp >= 0;
+    if (op === '<=') return cmp <= 0;
+    if (op === '>') return cmp > 0;
+    if (op === '<') return cmp < 0;
+    if (wild(minor)) return parsed.parts[0] === base.parts[0];
+    if (wild(patch)) return parsed.parts[0] === base.parts[0] && parsed.parts[1] === base.parts[1];
+    return cmp === 0;
+  }));
+}
+
+async function registryJson(path, signal) {
+  let lastError;
+  for (const base of [NPMJS, MIRROR]) {
+    try {
+      const response = await fetch(base + path, { signal, headers: { accept: 'application/json' } });
+      if (!response.ok) throw new Error(`HTTP ${response.status} from ${new URL(base).host}`);
+      return await response.json();
+    } catch (error) {
+      lastError = error;
+      if (signal?.aborted) throw error;
+    }
+  }
+  throw lastError;
+}
+
+const platformAllowed = (list, value) => !Array.isArray(list) || list.length === 0
+  || (list.some(entry => entry === value) && !list.some(entry => entry === `!${value}`))
+  || (!list.some(entry => !entry.startsWith('!')) && !list.some(entry => entry === `!${value}`));
+
+async function installPackagesPure(packages, { directory, global, signal, onProgress }) {
+  const tail = [];
+  const line = text => {
+    tail.push(text);
+    if (tail.length > 40) tail.shift();
+    onProgress?.({ stage: 'output', manager: 'pure', text });
+  };
+  const rootModules = global ? join(homedir(), '.local', 'lib', 'node_modules') : join(directory, 'node_modules');
+  const packuments = new Map();
+  const placed = new Map(); // name -> version at rootModules
+  const queue = packages.map(pkg => ({ name: pkg.name, spec: pkg.version, optional: false, parentDir: undefined, top: true }));
+  const installedTops = [];
+  try {
+    onProgress?.({ stage: 'starting', manager: 'pure' });
+    line(`autodisable9 pure install (no spawn) platform=${process.platform} arch=${process.arch} into ${rootModules}`);
+    while (queue.length > 0) {
+      signal?.throwIfAborted();
+      const item = queue.shift();
+      let { name, spec } = item;
+      if (spec?.startsWith('npm:')) { // alias: npm:<real-name>@<range>
+        const alias = /^npm:(@[^@/]+\/[^@/]+|[^@/]+)(?:@(.+))?$/.exec(spec);
+        if (!alias) throw new Error(`unsupported alias spec ${spec} for ${name}`);
+        spec = alias[2] ?? 'latest';
+        item.realName = alias[1];
+      }
+      const realName = item.realName ?? name;
+      const existing = placed.get(name);
+      if (existing && satisfies(existing, spec)) continue;
+      // Resolve metadata for the exact version.
+      let meta;
+      if (parseVersion(spec) && !/^[~^<>=]/.test(spec)) {
+        meta = await registryJson(`${encodeURIComponent(realName)}/${spec}`, signal);
+      } else {
+        if (!packuments.has(realName)) packuments.set(realName, await registryJson(encodeURIComponent(realName), signal));
+        const packument = packuments.get(realName);
+        const tagged = packument['dist-tags']?.[spec];
+        const candidates = Object.keys(packument.versions ?? {}).filter(version => satisfies(version, spec));
+        candidates.sort((a, b) => compareVersion(parseVersion(a), parseVersion(b)));
+        const chosen = tagged && satisfies(tagged, spec) ? tagged : candidates.at(-1);
+        if (!chosen) throw new Error(`no version of ${realName} satisfies ${spec}`);
+        meta = packument.versions[chosen];
+      }
+      if (!platformAllowed(meta.os, process.platform) || !platformAllowed(meta.cpu, process.arch)) {
+        const why = `os=${(meta.os ?? []).join('|') || 'any'} cpu=${(meta.cpu ?? []).join('|') || 'any'}, this host ${process.platform}/${process.arch}`;
+        if (item.optional) { line(`autodisable9 skip optional ${name}@${meta.version} (${why}); native binary cannot run here`); continue; }
+        throw new Error(`${name}@${meta.version} has no build for this host (${why})`);
+      }
+      const nest = existing && item.parentDir;
+      const modulesDir = nest ? join(item.parentDir, 'node_modules') : rootModules;
+      const destination = join(modulesDir, ...name.split('/'));
+      const already = (() => {
+        try { return JSON.parse(readFileSync(join(destination, 'package.json'), 'utf8')).version; } catch { return undefined; }
+      })();
+      if (already !== meta.version) {
+        const tarball = meta.dist?.tarball;
+        if (!tarball) throw new Error(`${name}@${meta.version} has no tarball`);
+        let buffer, lastError;
+        for (const url of [tarball, tarball.replace(NPMJS, MIRROR)]) {
+          try {
+            const response = await fetch(url, { signal });
+            if (!response.ok) throw new Error(`HTTP ${response.status} from ${new URL(url).host}`);
+            buffer = Buffer.from(await response.arrayBuffer());
+            break;
+          } catch (error) { lastError = error; if (signal?.aborted) throw error; }
+        }
+        if (!buffer) throw lastError ?? new Error(`download failed for ${name}`);
+        const integrity = meta.dist?.integrity;
+        if (integrity?.startsWith('sha512-')) {
+          const digest = createHash('sha512').update(buffer).digest('base64');
+          if (digest !== integrity.slice('sha512-'.length)) throw new Error(`integrity mismatch for ${name}@${meta.version}`);
+        }
+        const staging = `${destination}.tmp-${process.pid}`;
+        rmSync(staging, { recursive: true, force: true });
+        mkdirSync(staging, { recursive: true });
+        extractTarGz(buffer, staging);
+        if (!existsSync(join(staging, 'package.json'))) { rmSync(staging, { recursive: true, force: true }); throw new Error(`${name} tarball has no package.json`); }
+        rmSync(destination, { recursive: true, force: true });
+        mkdirSync(dirname(destination), { recursive: true });
+        renameSync(staging, destination);
+        line(`autodisable9 installed ${name}@${meta.version}`);
+      }
+      if (!nest) placed.set(name, meta.version);
+      if (item.top) installedTops.push({ name, destination });
+      const scripts = Object.keys(meta.scripts ?? {}).filter(script => ['preinstall', 'install', 'postinstall', 'prepare'].includes(script));
+      if (scripts.length > 0) line(`autodisable9 lifecycle scripts skipped for ${name} (no spawn on iOS): ${scripts.join(', ')}`);
+      for (const [dep, depSpec] of Object.entries(meta.dependencies ?? {})) {
+        queue.push({ name: dep, spec: depSpec, optional: false, parentDir: destination });
+      }
+      for (const [dep, depSpec] of Object.entries(meta.optionalDependencies ?? {})) {
+        if (!(dep in (meta.dependencies ?? {}))) queue.push({ name: dep, spec: depSpec, optional: true, parentDir: destination });
+      }
+    }
+    if (global) {
+      const binDir = join(homedir(), '.local', 'bin');
+      mkdirSync(binDir, { recursive: true });
+      for (const { name, destination } of installedTops) {
+        const manifest = JSON.parse(readFileSync(join(destination, 'package.json'), 'utf8'));
+        const bins = typeof manifest.bin === 'string' ? { [name.split('/').at(-1)]: manifest.bin } : (manifest.bin ?? {});
+        for (const [binName, binPath] of Object.entries(bins)) {
+          const target = join(destination, binPath);
+          const link = join(binDir, binName);
+          rmSync(link, { force: true });
+          try {
+            symlinkSync(target, link);
+          } catch {
+            writeFileSync(link, `#!/usr/bin/env node\nimport(${JSON.stringify(target)}).catch(error => { console.error(error?.message ?? error); process.exit(1); });\n`);
+          }
+          try { chmodSync(link, 0o755); } catch { /* detection also accepts the JS target */ }
+          line(`autodisable9 linked ${link} -> ${target}`);
+        }
+        if (name === '@openai/codex' && process.platform === 'openharmony') {
+          line('autodisable9 note: Codex JS entry installed, but its native binary has no iOS build (platform packages are linux/darwin/win32 only) and OS child processes are unavailable on iOS, so Codex cannot run on this iPhone; connect a computer host to use Codex.');
+        }
+      }
+    }
+    return { code: 0, tail, manager: { name: 'pure' } };
+  } catch (error) {
+    if (!signal?.aborted) {
+      line(`autodisable9 pure install failed: ${cleanAgentDiagnostic(error?.message ?? String(error))}`);
+      line(`autodisable9 diag platform=${process.platform} arch=${process.arch} execPath=${process.execPath} home=${homedir()} root=${rootModules}`);
+    }
+    return { code: null, tail, manager: { name: 'pure' } };
+  }
+}
+
+const spawnUnavailable = () => process.platform === 'openharmony';
+
 /** Completion is reported by the caller after checking its installed component. */
 export async function installPackages(packages, { directory, global = false, signal, onProgress, env = process.env } = {}) {
+  // autodisable9: spawning npm is impossible on iOS; go straight to pure files.
+  if (spawnUnavailable()) return installPackagesPure(packages, { directory, global, signal, onProgress });
   let manager = managerCommand('npm', { env }) ?? (global ? undefined : managerCommand('pnpm', { env }));
   if (!manager) {
     try {
@@ -270,6 +468,9 @@ export async function installPackages(packages, { directory, global = false, sig
       : ['add', '--dir', directory, '--prod', '--save-exact', '--reporter=append-only', ...specs];
   const run = extra => runManager(manager, [...args, ...extra], { ...options, onLine: text => progress('output', { text }) });
   let result = await run([]);
+  if (result.code !== 0 && result.tail?.some(text => text.includes('ERR_OHOS_NO_SPAWN'))) {
+    return installPackagesPure(packages, { directory, global, signal, onProgress });
+  }
   if (result.code !== 0 && mirror && !signal?.aborted && !result.lifecycle && DOWNLOAD_ERRORS.has(result.failureCode)) {
     progress('retrying', { registry: MIRROR });
     result = await run([`--registry=${MIRROR}`]);
