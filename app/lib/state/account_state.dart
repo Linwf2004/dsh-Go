@@ -117,6 +117,12 @@ final accountEngineStarterProvider = Provider<Future<void> Function()>((ref) {
     };
   }
   return () async {
+    // autodisable5: native status events are fire-and-forget; a missed
+    // running event leaves the Dart phase stale (e.g. installed while the
+    // engine is up), and starting an already-running engine emits nothing
+    // new — sign-in then waited the full engineWait on a live engine.
+    // Re-read the native status before deciding.
+    await ref.read(localRuntimeProvider.notifier).refreshStatus();
     final phase = ref.read(localRuntimeProvider).status.phase;
     if (phase == RuntimePhase.installed || phase == RuntimePhase.error) {
       await ref.read(localRuntimeProvider.notifier).start();
@@ -669,6 +675,32 @@ class AccountController extends Notifier<AccountState> {
       // The wait below reports an engine that never comes up.
     }
     final AccountApi api;
+    // autodisable5: while waiting for the engine, keep re-reading the native
+    // status (a missed running event otherwise strands sign-in on
+    // 「正在启动引擎」 until engineWait), retry the start if it fell back to
+    // installed/error, and rebuild a failed local connection instead of
+    // waiting for a network kick that may never come.
+    var startRetries = 0;
+    final nudge = _api == null && !ref.read(defaultHostProvider).isThisComputer
+        ? Timer.periodic(const Duration(seconds: 2), (_) {
+            if (!ref.mounted || !identical(_run, run) || run.cancelled) return;
+            unawaited(() async {
+              await ref.read(localRuntimeProvider.notifier).refreshStatus();
+              if (!ref.mounted || !identical(_run, run) || run.cancelled) return;
+              final phase = ref.read(localRuntimeProvider).status.phase;
+              if ((phase == RuntimePhase.installed || phase == RuntimePhase.error) && startRetries < 3) {
+                startRetries++;
+                try {
+                  await ref.read(accountEngineStarterProvider)();
+                } catch (_) {}
+              } else if (phase == RuntimePhase.running &&
+                  ref.read(localConnectionProvider).hasError &&
+                  !ref.read(localConnectionProvider).isLoading) {
+                ref.invalidate(localConnectionProvider);
+              }
+            }());
+          })
+        : null;
     try {
       api = await _waitForApi();
     } on _Cancelled {
@@ -676,6 +708,8 @@ class AccountController extends Notifier<AccountState> {
     } on TimeoutException {
       _fail(run, const SignInFailure(SignInFailureKind.engine));
       return;
+    } finally {
+      nudge?.cancel();
     }
     if (!ref.mounted || !identical(_run, run)) return;
     if (api is DshAccountApi) {
