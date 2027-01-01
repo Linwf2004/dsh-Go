@@ -530,16 +530,54 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
   static weak var shared: EngineChannel?
 
   /// Live engine origin + launch token for the shortcut intent, or nil when
-  /// the engine is not running. Read on the engine queue.
-  func shortcutEndpoint() -> (origin: String, token: String)? {
+  /// the engine is not running. Read on the engine queue. The workspace is
+  /// the same directory Dart passes as `cwd` for a local new conversation
+  /// (LocalPaths.workspace), so a shortcut session lands where an in-app one
+  /// would instead of the Host process default.
+  func shortcutEndpoint() -> (origin: String, token: String, workspace: String)? {
     queue.sync {
       let state = native?.currentState() ?? [:]
       guard state["phase"] as? String == "running",
         let origin = state["baseUrl"] as? String, !origin.isEmpty,
         let token = state["token"] as? String, !token.isEmpty
       else { return nil }
-      return (origin, token)
+      return (origin, token, workspace.path)
     }
+  }
+
+  /// autodisable8: one line per shortcut step in the engine log the user can
+  /// read in the app (the intent previously logged nothing, so a prompt that
+  /// sat in the inbox left no trace). Never pass the question, token or
+  /// cookie here.
+  func shortcutLog(_ line: String) {
+    queue.async { [self] in _ = appendLog("[dsh-app] autodisable8 siri " + line, stream: "system") }
+  }
+
+  /// autodisable8: the shortcut's turn counts as a local turn for the
+  /// continued-processing / background-protection claims, exactly like the
+  /// Dart `turnRunning` channel. Without this the session is in no list and
+  /// not open, Dart reports no local turn, and the lifecycle push tells the
+  /// Host computePermission=denied for the whole shortcut turn.
+  func shortcutTurnRunning(_ running: Bool) {
+    let apply = { [self] in
+      shortcutClaimRunning = running
+      refreshTurnClaims()
+    }
+    if Thread.isMainThread { apply() } else { DispatchQueue.main.sync(execute: apply) }
+  }
+
+  /// Lifecycle as last pushed to the Host, for the shortcut log.
+  func shortcutLifecycle() -> (foreground: Bool, continued: Bool) {
+    queue.sync { (lifecycle.foreground, lifecycle.continued) }
+  }
+
+  /// Main thread only: every turn source (Dart local turn, phone task,
+  /// shortcut claim) feeds the same two claims, so one source ending cannot
+  /// cancel another's.
+  private func refreshTurnClaims() {
+    let running = localTurnRunning || phoneTaskRunning || shortcutClaimRunning
+    continued.update(running: running)
+    backgroundProtection.update(taskRunning: running)
   }
 
   static var isBundled: Bool {
@@ -611,9 +649,18 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
   private var runBeganAt: Date?
   private var runningSince: Date?
   // autodisable5: cold-start segment timings, logged once when running.
+  // autodisable8: the segments only covered begin() itself (~150ms of a
+  // ~6.5s total); the rest is nativeBegin returning -> phase running, i.e.
+  // Node/V8 init, the preload chain, CLI profile/bundle load and listen.
+  // These milestones split that gap; the JS side logs its own per-import
+  // marks ([dsh-app] autodisable8 jsboot) from runtime/ios/boot/startup.mjs.
   private var startupSegments: [(String, TimeInterval)] = []
   private var startupBeganAt: Date?
+  private var startupNativeBeginReturnedAt: Date?
+  private var startupFirstLogAt: Date?
+  private var startupLogLines = 0
   private var startupLogged = false
+  private var pollInterval: TimeInterval = 0
   private var unstableCycles = 0
   private static let unstableWindowSeconds: TimeInterval = 90
   private static let watchdogSeconds: TimeInterval = 120
@@ -634,6 +681,8 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
   // conversation has appeared in its session list.
   private var localTurnRunning = false
   private var phoneTaskRunning = false
+  // autodisable8: a Shortcuts/Siri "问 dsh" turn in flight (main thread).
+  private var shortcutClaimRunning = false
   private let pathMonitor = NWPathMonitor()
   private var pathStarted = false
 
@@ -708,8 +757,7 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
       IOSPhoneControl.shared.onTaskActivityChanged = { [weak self] active in
         guard let self else { return }
         self.phoneTaskRunning = active
-        self.continued.update(running: self.localTurnRunning || active)
-        self.backgroundProtection.update(taskRunning: self.localTurnRunning || active)
+        self.refreshTurnClaims()
       }
       IOSPetOverlay.shared.onKeepingAliveChanged = { [weak self] active in
         self?.queue.async { [weak self] in
@@ -859,8 +907,7 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
           let running = arguments["running"] as? Bool ?? false
           DispatchQueue.main.async { [self] in
             localTurnRunning = running
-            continued.update(running: running || phoneTaskRunning)
-            backgroundProtection.update(taskRunning: running || phoneTaskRunning)
+            refreshTurnClaims()
           }
           reply(nil)
         case "reset":
@@ -1267,6 +1314,9 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
     startupBeganAt = beginT0
     var mark = beginT0
     startupSegments = []
+    startupNativeBeginReturnedAt = nil
+    startupFirstLogAt = nil
+    startupLogLines = 0
     startupLogged = false
     func segment(_ name: String) {
       let now = Date()
@@ -1366,6 +1416,7 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
         runtime: installer.root.path, guest: guestRoot.path, home: dshHome.path, cache: cache.path,
         linuxDirectory: linuxDirectory.path, workspace: workspace.path, env: launchEnvironment)
       segment("nativeBegin")
+      startupNativeBeginReturnedAt = Date()
       // Native begin accepted an asynchronous start, not a successfully loaded
       // JS owner. Keep a fallback ticket until this generation has fully joined.
       if guestStartupTemporary != nil {
@@ -1375,6 +1426,7 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
       pendingGuestTemporary = nil
       startPolling()
       startPhone()
+      segment("afterNativeBegin")
     } catch {
       if let temporary = pendingGuestTemporary,
          case .retained(let reason) = temporary.beforeAcceptanceFailed() {
@@ -1497,10 +1549,15 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
     emitStatus()
   }
 
-  private func startPolling() {
-    guard timer == nil else { return }
+  // autodisable8: poll at 25ms while starting/stopping so the running (or
+  // exited -> queued start) transition is observed up to ~75ms sooner than
+  // the old fixed 100ms; collect() drops back to 100ms once running.
+  private func startPolling(interval: TimeInterval = 0.025) {
+    if timer != nil, pollInterval == interval { return }
+    timer?.cancel()
+    pollInterval = interval
     let source = DispatchSource.makeTimerSource(queue: queue)
-    source.schedule(deadline: .now() + 0.1, repeating: 0.1)
+    source.schedule(deadline: .now() + interval, repeating: interval)
     source.setEventHandler { [weak self] in self?.collect() }
     timer = source
     source.resume()
@@ -1543,7 +1600,15 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
       case "ready":
         if let ready = event["token"] as? String { rememberSecret(ready) }
       case "log":
-        if let line = event["line"] as? String { batch.append(appendLog(line, stream: event["stream"] as? String ?? "stdout", emit: false)) }
+        if let line = event["line"] as? String {
+          // autodisable8: first engine output splits Node/preload boot from
+          // the CLI's profile/bundle load that follows it.
+          if !startupLogged, startupBeganAt != nil {
+            if startupFirstLogAt == nil { startupFirstLogAt = Date() }
+            startupLogLines += 1
+          }
+          batch.append(appendLog(line, stream: event["stream"] as? String ?? "stdout", emit: false))
+        }
       case "exit":
         let code = event["exitCode"] as? Int ?? -1
         batch.append(appendLog("Node 已退出（code=\(code)）。", stream: "system", emit: false))
@@ -1628,14 +1693,22 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
       lastToken = token
       lastExitCode = exitCode
       lastErrorCode = errorCode
-      // autodisable5: one cold-start timing line per run, segments measured
-      // in begin() plus nativeBegin->running (Node boot + plugin load).
+      // autodisable8: one cold-start timing line per run. Segments cover
+      // begin(); nodeBoot is nativeBegin returning -> running observed
+      // (Node/V8 init + preload chain + CLI profile/bundle load + listen,
+      // split further by the jsboot marks), firstLog is begin -> first
+      // engine output line.
       if phase == "running", !startupLogged {
         startupLogged = true
-        let total = startupBeganAt.map { Date().timeIntervalSince($0) } ?? -1
+        let now = Date()
+        let total = startupBeganAt.map { now.timeIntervalSince($0) } ?? -1
+        let nodeBoot = startupNativeBeginReturnedAt.map { now.timeIntervalSince($0) } ?? -1
+        let firstLog = startupFirstLogAt.flatMap { at in startupBeganAt.map { at.timeIntervalSince($0) } } ?? -1
         let parts = startupSegments.map { "\($0.0)=\(Int($0.1 * 1000))ms" }.joined(separator: " ")
         _ = appendLog(
-          "[dsh-app] autodisable5 startup total=\(Int(total * 1000))ms \(parts)",
+          "[dsh-app] autodisable8 startup total=\(Int(total * 1000))ms \(parts)"
+            + " nodeBoot=\(Int(nodeBoot * 1000))ms firstLog=\(Int(firstLog * 1000))ms"
+            + " logLines=\(startupLogLines)",
           stream: "system")
       }
       // autodisable1: a start that never reached running, with a third-party
@@ -1662,6 +1735,9 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
       }
       emitStatus()
     }
+    if phase == "running", pollInterval < 0.1 {
+      startPolling(interval: 0.1)
+    }
     if phase == "exited" || phase == "error", let next = queuedStart {
       queuedStart = nil
       do {
@@ -1674,6 +1750,7 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
     if !["starting", "running", "stopping"].contains(phase), let source = timer {
       source.cancel()
       timer = nil
+      pollInterval = 0
     }
   }
 

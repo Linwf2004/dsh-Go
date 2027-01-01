@@ -29,6 +29,42 @@ RELOCATION_FILES = ('runtime/ios/storage/relocate.mjs', 'runtime/ios/storage/pre
 PRELOAD_BEFORE = "await import('./publication/preload.mjs');\n"
 PRELOAD_AFTER = PRELOAD_BEFORE + "await import('../ios/storage/preload.mjs');\n"
 APP_EXEC_PRELOAD = "await import('./local-web-preload.mjs');\n"
+# autodisable8: boot timing + the fs probe cache iOS never had (the shared
+# composition strips boot-cache from the OHOS local-web variant and iOS drops
+# that preload). startup.mjs installs it rooted at the installed runtime tree
+# and times each remaining preload import; both files are iOS-only additions.
+BOOT_STARTUP = 'runtime/ios/boot/startup.mjs'
+BOOT_CACHE = 'runtime/ios/boot/boot-cache.mjs'
+BOOT_CACHE_SOURCE = 'runtime/boot/boot-cache.mjs'
+BOOT_IMPORT = "try { await import('../ios/boot/startup.mjs'); } catch { /* boot timing/cache only */ }\n"
+
+
+def timed_preload(text):
+    """Wrap each top-level `await import('...');` preload line in the boot
+    mark startup.mjs installs, falling back to a plain import when it is
+    absent (workers, cache disabled, startup failed)."""
+    lines = []
+    wrapped = 0
+    for line in text.splitlines(keepends=True):
+        stripped = line.strip()
+        prefix = ''
+        if stripped.startswith("await import('") and stripped.endswith("');"):
+            specifier = stripped[len("await import('"):-len("');")]
+        elif " = await import('" in stripped and stripped.endswith("');"):
+            prefix, rest = stripped.split(" = await import('", 1)
+            prefix += ' = '
+            specifier = rest[:-len("');")]
+        else:
+            lines.append(line)
+            continue
+        name = specifier.removeprefix('./').removeprefix('../')
+        lines.append(
+            f"{prefix}await (globalThis.__dshBootMark?.('{name}', () => import('{specifier}'))"
+            f" ?? import('{specifier}'));\n")
+        wrapped += 1
+    if wrapped < 10:
+        raise ValueError('iOS preload import chain differs from the shared input')
+    return ''.join(lines)
 # Keep platform diagnostics local to the iOS output; each exact edit must match once.
 DIAGNOSTIC_EDITS = {
     'runtime/ohos/process/rg.mjs': (
@@ -263,6 +299,9 @@ def specialize(expanded, out, composer):
     worker_env = (Path(__file__).resolve().parents[2] / WORKER_ENV).read_bytes()
     relocation = {name: (Path(__file__).resolve().parents[2] / name).read_bytes()
                   for name in (*RELOCATION_FILES, *guest.FILES)}
+    repo = Path(__file__).resolve().parents[2]
+    relocation[BOOT_STARTUP] = (repo / BOOT_STARTUP).read_bytes()
+    relocation[BOOT_CACHE] = (repo / BOOT_CACHE_SOURCE).read_bytes()
     preload = (expanded / 'files' / PRELOAD).read_text()
     if preload.count(PRELOAD_BEFORE) != 1 or '../ios/storage/preload.mjs' in preload:
         raise ValueError('iOS relocation preload differs from the shared input')
@@ -272,8 +311,11 @@ def specialize(expanded, out, composer):
         raise ValueError('iOS local profile preload differs from the shared input')
     preload = preload.replace(APP_EXEC_PRELOAD, '')
     guest_preload = (Path(__file__).with_name('guest-preload.js.txt')).read_text()
-    guest_boot = preload.replace(PRELOAD_BEFORE, PRELOAD_AFTER + guest_preload)
-    preload = preload.replace(PRELOAD_BEFORE, PRELOAD_AFTER).encode()
+    # autodisable8: boot timing/cache first, then time each preload import.
+    guest_boot = BOOT_IMPORT + timed_preload(
+        preload.replace(PRELOAD_BEFORE, PRELOAD_AFTER + guest_preload))
+    preload = (BOOT_IMPORT + timed_preload(
+        preload.replace(PRELOAD_BEFORE, PRELOAD_AFTER))).encode()
     relocation.update(guest_overrides)
     relocation['runtime/ios/guest/overrides.json'] = composer.json_bytes(guest_mapping)
     relocation['runtime/ohos/preload-guest.mjs'] = ("await import('../ios/guest/overrides.mjs');\n" + guest_boot).encode()

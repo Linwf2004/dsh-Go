@@ -1138,6 +1138,12 @@ class ChatController extends Notifier<ChatState> {
         unawaited(_autoAllow(request));
       case HostRequestCancelledEvent(:final eventId) when _autoAnswered.contains(eventId):
         _autoAnswered = Set.unmodifiable({..._autoAnswered}..remove(eventId));
+      // autodisable8: approvals restored by a snapshot/resync never pass
+      // through ApprovalRequestedEvent; sweep them too.
+      case SessionSnapshotEvent() when _autoApprove || !manualReviewEnabled(ref):
+        for (final pending in _transcript.pendingApprovals.values) {
+          unawaited(_autoAllow(pending));
+        }
       default:
         break;
     }
@@ -1150,15 +1156,40 @@ class ChatController extends Notifier<ChatState> {
     final scope = _approvalScope;
     _autoAnswered = Set.unmodifiable({..._autoAnswered, request.eventId});
     state = state.copyWith(autoAnswered: _autoAnswered);
-    try {
-      await client.respondApproval(request, ApprovalDecision.allowOnce);
-    } catch (e) {
+    // autodisable8: answering in the same instant the request event arrives
+    // can race the Host waterfall registration — the response is dropped and
+    // the tool hangs until the next user message wakes the turn (manual taps
+    // never hit this; they answer seconds later). Retry while the Host still
+    // lists the approval as pending; it withdraws it once resumed.
+    Object? lastError;
+    for (final delay in const [
+      Duration.zero,
+      Duration(milliseconds: 300),
+      Duration(seconds: 1),
+      Duration(seconds: 2),
+      Duration(seconds: 4),
+    ]) {
+      if (delay > Duration.zero) await Future<void>.delayed(delay);
       if (!ref.mounted || !identical(scope, _approvalScope)) return;
-      // Put the card back so the person can answer it by hand.
-      _autoAnswered = Set.unmodifiable({..._autoAnswered}..remove(request.eventId));
-      final failure = chatError(e, action: appL10n.stateChatAutoApproveFailed);
-      state = state.copyWith(autoAnswered: _autoAnswered, error: failure.text, errorDetail: failure.detail);
+      if (!_transcript.pendingApprovals.containsKey(request.eventId)) return;
+      try {
+        await client.respondApproval(request, ApprovalDecision.allowOnce);
+        lastError = null;
+        debugPrint('[dsh-app] autodisable8 auto-allow sent ${request.toolName}');
+      } catch (e) {
+        lastError = e;
+        debugPrint('[dsh-app] autodisable8 auto-allow retry ${request.toolName}: $e');
+      }
     }
+    if (!ref.mounted || !identical(scope, _approvalScope)) return;
+    if (!_transcript.pendingApprovals.containsKey(request.eventId)) return;
+    // Still pending after every retry: put the card back with a visible error.
+    _autoAnswered = Set.unmodifiable({..._autoAnswered}..remove(request.eventId));
+    final failure = chatError(
+      lastError ?? StateError('ERR_AUTO_ALLOW_NOT_RESUMED'),
+      action: appL10n.stateChatAutoApproveFailed,
+    );
+    state = state.copyWith(autoAnswered: _autoAnswered, error: failure.text, errorDetail: failure.detail);
   }
 
   /// "本对话都允许": allows [request] (and anything else pending) once, then

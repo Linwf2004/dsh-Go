@@ -132,6 +132,7 @@ final class IOSPhoneTaskConsent {
       let now = self.now(), now.isFinite, now >= 0,
       (now + 30 * 60).isFinite, now + 30 * 60 > now else { return false }
     grantOwner = owner; grantedAt = now; grantedUntil = now + 30 * 60; lastGrantSample = now
+    NSLog("[dsh-app] autodisable8 phone grant issued auto=%@", auto ? "yes" : "no")
     watchGrant()
     return live() && isGranted && grantOwner == owner
   }
