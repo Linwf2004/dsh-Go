@@ -392,6 +392,10 @@ class VoiceInputController extends ChangeNotifier with WidgetsBindingObserver {
               : wordsForIos
               ? appL10n.iosVoiceAllowSystem
               : appL10n.voiceChooseSystem,
+          // autodisable5: on iOS this branch is usually speech-recognition
+          // permission denied/restricted; offer the system settings page
+          // directly instead of only the mode-change entry.
+          openSettings: wordsForIos,
           change: true,
         ),
       );

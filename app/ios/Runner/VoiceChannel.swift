@@ -166,10 +166,27 @@ final class VoiceChannel: NSObject, FlutterStreamHandler {
 
   /// The phone's language, then the others the person reads: `en_CN` and the like
   /// have no recognizer of their own.
+  /// autodisable5: a requested/default locale with no supported or available
+  /// recognizer used to dead-end dictation ("can't hear speech": e.g. the
+  /// system locale is en_US while the person speaks Chinese, or the exact
+  /// regional variant is unsupported). Walk a fallback chain instead: the
+  /// requested language, the preferred languages, then any supported locale
+  /// sharing a language code with them; prefer an available recognizer.
   private static func recognizer(_ language: String?) -> SFSpeechRecognizer? {
-    if let language { return SFSpeechRecognizer(locale: Locale(identifier: language)) }
-    return SFSpeechRecognizer()
-      ?? Locale.preferredLanguages.lazy.compactMap { SFSpeechRecognizer(locale: Locale(identifier: $0)) }.first
+    var wanted: [String] = []
+    if let language { wanted.append(language) }
+    wanted.append(contentsOf: Locale.preferredLanguages)
+    let supported = SFSpeechRecognizer.supportedLocales()
+    var candidates: [Locale] = []
+    for tag in wanted {
+      let locale = Locale(identifier: tag)
+      if supported.contains(locale) { candidates.append(locale) }
+      // Same language, another region (zh_Hans_CN -> zh-CN and the like).
+      let code = locale.languageCode
+      candidates.append(contentsOf: supported.filter { $0.languageCode == code })
+    }
+    let recognizers = candidates.compactMap { SFSpeechRecognizer(locale: $0) }
+    return recognizers.first { $0.isAvailable } ?? recognizers.first ?? SFSpeechRecognizer()
   }
 
   private static func failure(_ code: String, code voiceCode: Int) -> FlutterError {
@@ -202,8 +219,13 @@ private final class RecognizerSession: VoiceSession {
 
   func start() throws {
     request.shouldReportPartialResults = true
-    // On the phone when it can be: what's said stays here.
-    request.requiresOnDeviceRecognition = recognizer.supportsOnDeviceRecognition
+    request.taskHint = .dictation
+    // autodisable5: supportsOnDeviceRecognition only says the device can do
+    // it, not that this locale's on-device model is downloaded. Forcing it
+    // made dictation hear nothing / fail with no-speech when the model was
+    // absent. Allow Apple's service as the fallback (the usage description
+    // already discloses this); on-device is still used when available.
+    request.requiresOnDeviceRecognition = false
     try microphone.start { [request = self.request, emit = self.emit] buffer in
       request.append(buffer)
       let level = inputLevel(buffer)

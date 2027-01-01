@@ -524,6 +524,24 @@ extension String {
 /// dsh/runtime: the engine on this phone. The same runtime as HarmonyOS, except that
 /// stop and start work in place, since each run has its own Node Environment.
 final class EngineChannel: NSObject, FlutterStreamHandler {
+  // autodisable5: the Shortcuts/Siri "问 dsh" intent (SiriIntents.swift) runs
+  // without opening the app and needs the live engine endpoint. Weak: the
+  // plugin registry owns the channel.
+  static weak var shared: EngineChannel?
+
+  /// Live engine origin + launch token for the shortcut intent, or nil when
+  /// the engine is not running. Read on the engine queue.
+  func shortcutEndpoint() -> (origin: String, token: String)? {
+    queue.sync {
+      let state = native?.currentState() ?? [:]
+      guard state["phase"] as? String == "running",
+        let origin = state["baseUrl"] as? String, !origin.isEmpty,
+        let token = state["token"] as? String, !token.isEmpty
+      else { return nil }
+      return (origin, token)
+    }
+  }
+
   static var isBundled: Bool {
     Bundle.main.url(forResource: "runtime", withExtension: "zip", subdirectory: "dsh-runtime") != nil
       && Bundle.main.privateFrameworksPath.map {
@@ -628,6 +646,7 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
     guestRoot = EngineChannel.prepared(filesDirectory.appendingPathComponent("runtime/rootfs", isDirectory: true))
     installer = RuntimeInstaller(base: filesDirectory.appendingPathComponent("dsh-runtime", isDirectory: true))
     super.init()
+    EngineChannel.shared = self
     excludeFromBackup(filesDirectory.appendingPathComponent("runtime", isDirectory: true))
     methods.setMethodCallHandler { [weak self] call, result in
       self?.handle(call, result: result) ?? result(FlutterMethodNotImplemented)
